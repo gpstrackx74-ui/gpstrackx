@@ -785,8 +785,15 @@ export const Vehicles: React.FC<VehiclesProps> = ({ onViewVehicle, onPlanRouteFo
     setHistoryModalVehicle(v);
     setLoadingHistory(true);
     try {
-      const trips = await api.getVehicleTrips(v.id);
-      setVehicleHistoryTrips(trips || []);
+      const [trips, vehData] = await Promise.all([
+        api.getVehicleTrips(v.id).catch(() => []),
+        api.getVehicle(v.id).catch(() => null)
+      ]);
+      const list = [...(trips || [])];
+      if (vehData?.activeRoute && !list.some((t: any) => t.id === vehData.activeRoute.id)) {
+        list.unshift(vehData.activeRoute);
+      }
+      setVehicleHistoryTrips(list);
     } catch (e) {
       setVehicleHistoryTrips([]);
     } finally {

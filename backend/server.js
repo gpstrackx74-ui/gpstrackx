@@ -813,10 +813,11 @@ app.get('/api/vehicles/:id/trips', authenticateToken, (req, res) => {
         v.stoppages_count as veh_stoppages_count,
         v.total_toll_fee as veh_total_toll_fee
       FROM routes r
-      LEFT JOIN vehicles v ON r.vehicle_id = v.id
+      LEFT JOIN vehicles v ON (r.vehicle_id = v.id OR (r.vehicle_registration_no IS NOT NULL AND v.registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
       WHERE r.vehicle_id = ?
+         OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = (SELECT LOWER(TRIM(registration_no)) FROM vehicles WHERE id = ?))
       ORDER BY r.id DESC
-    `).all(vehicleId);
+    `).all(vehicleId, vehicleId);
 
     const formattedTrips = trips.map(t => {
       let waypoints = [];
@@ -1009,13 +1010,18 @@ app.get('/api/vehicles/:id', authenticateToken, (req, res) => {
 
   // Get active route details (or fallback to latest recorded route for this vehicle)
   let activeRoute = db.prepare(`
-    SELECT * FROM routes WHERE vehicle_id = ? AND is_active = 1
-  `).get(vehicleId);
+    SELECT * FROM routes 
+    WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)))) 
+      AND is_active = 1
+    ORDER BY id DESC LIMIT 1
+  `).get(vehicleId, vehicle.registration_no || '');
 
   if (!activeRoute) {
     activeRoute = db.prepare(`
-      SELECT * FROM routes WHERE vehicle_id = ? ORDER BY id DESC LIMIT 1
-    `).get(vehicleId);
+      SELECT * FROM routes 
+      WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)))
+      ORDER BY id DESC LIMIT 1
+    `).get(vehicleId, vehicle.registration_no || '');
   }
 
   let stoppages = [];
@@ -2799,17 +2805,23 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     // Async sync created routes and vehicle to Supabase
     (async () => {
       try {
-        await supabaseService.query('DELETE FROM stoppages WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = $1)', [vehicle_id]);
-        await supabaseService.query('DELETE FROM manual_toll_gates WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = $1)', [vehicle_id]);
-        await supabaseService.query('DELETE FROM fastag_transactions WHERE vehicle_id = $1', [vehicle_id]);
-        await supabaseService.query('DELETE FROM routes WHERE vehicle_id = $1', [vehicle_id]);
+        const updatedVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
+        if (updatedVehicle) {
+          // Sync vehicle FIRST so cloud foreign keys exist
+          await supabaseService.syncVehicle(updatedVehicle);
+        }
+
+        try {
+          await supabaseService.query(
+            'DELETE FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))', 
+            [vehicle_id, vehicleRegNo]
+          );
+        } catch (e) { }
 
         for (const cr of createdRoutes) {
           const fullRoute = db.prepare('SELECT * FROM routes WHERE id = ?').get(cr.id);
           if (fullRoute) await supabaseService.syncRoute(fullRoute);
         }
-        const updatedVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
-        if (updatedVehicle) await supabaseService.syncVehicle(updatedVehicle);
       } catch (err) {
         console.error('[Batch Import Supabase Sync Error]:', err.message);
       }
@@ -2867,7 +2879,7 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
   const vehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
   if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
 
-  const vehicleRegNo = vehicle.registration_no || `TRUCK-${vehicle_id}`;
+  const vehicleRegNo = (vehicle.registration_no || `TRUCK-${vehicle_id}`).trim().toUpperCase();
 
   const waypointsJson = JSON.stringify(waypoints || []);
   const tollGatesJson = JSON.stringify(toll_gates || []);
@@ -2880,8 +2892,12 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
       db.prepare('UPDATE vehicles SET assigned_user_id = ? WHERE id = ?').run(parseInt(assigned_user_id), vehicle_id);
     }
 
-    // Deactivate previous active routes for this vehicle
-    db.prepare('UPDATE routes SET is_active = 0 WHERE vehicle_id = ?').run(vehicle_id);
+    // Deactivate previous active routes for this vehicle (by vehicle_id or registration number)
+    db.prepare(`
+      UPDATE routes SET is_active = 0 
+      WHERE vehicle_id = ? 
+         OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)))
+    `).run(vehicle_id, vehicleRegNo);
 
     const insertRouteStmt = db.prepare(`
       INSERT INTO routes (
@@ -3081,14 +3097,25 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
 
   try {
     const newRouteId = saveTx();
+    const targetVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
+    if (targetVehicle) {
+      // 1. Sync vehicle to cloud database FIRST so foreign keys exist
+      try {
+        await supabaseService.syncVehicle(targetVehicle);
+      } catch (e) { }
+    }
+
     const savedRoute = db.prepare('SELECT * FROM routes WHERE id = ?').get(newRouteId);
     if (savedRoute) {
       try {
-        await supabaseService.query('UPDATE routes SET is_active = 0 WHERE vehicle_id = $1', [vehicle_id]);
+        await supabaseService.query(
+          'UPDATE routes SET is_active = 0 WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
+          [vehicle_id, vehicleRegNo]
+        );
       } catch (e) { }
-      supabaseService.syncRoute(savedRoute);
+      // 2. Sync route to cloud database
+      await supabaseService.syncRoute(savedRoute);
 
-      const targetVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
       if (targetVehicle) {
         supabaseService.syncVehicle(targetVehicle);
 

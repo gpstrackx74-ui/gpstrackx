@@ -162,8 +162,13 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
         api.getVehicleTrips(targetId).catch(() => [])
       ]);
       setVehicle(data.vehicle);
-      const tripsList = trips || [];
-      setAllTrips(tripsList);
+      const fetchedTrips = trips || [];
+      const combinedTrips = [...fetchedTrips];
+      if (data.activeRoute && !combinedTrips.some(t => t.id === data.activeRoute.id)) {
+        combinedTrips.unshift(data.activeRoute);
+      }
+      setAllTrips(combinedTrips);
+      const tripsList = combinedTrips;
 
       // If a specific historical trip was passed from Trip History, display it with full route details
       if (historicalTrip) {
@@ -201,7 +206,7 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
         setStoppages(data.stoppages || []);
         setManualTolls(data.manualTolls || []);
       } else {
-        // User has explicitly chosen a date, find trip matching selectedDate
+        // User has a selected date, find trip matching selectedDate
         const targetYMD = normalizeToYMD(selectedDate);
         const matchingTrip = tripsList.find((t: any) => {
           const d1 = normalizeToYMD(t.trip_date || (t.created_at ? t.created_at.split('T')[0] : ''));
@@ -225,6 +230,18 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
               if (Array.isArray(tg)) setManualTolls(tg);
             }
           } catch (_) { }
+        } else if (data.activeRoute) {
+          // Fallback to active route if it exists and matches or if viewing current route
+          const activeYMD = normalizeToYMD(data.activeRoute.trip_date || (data.activeRoute.created_at ? data.activeRoute.created_at.split('T')[0] : ''));
+          if (!targetYMD || targetYMD === activeYMD) {
+            setActiveRoute(data.activeRoute);
+            setStoppages(data.stoppages || []);
+            setManualTolls(data.manualTolls || []);
+          } else {
+            setActiveRoute(null);
+            setStoppages([]);
+            setManualTolls([]);
+          }
         } else {
           setActiveRoute(null);
           setStoppages([]);

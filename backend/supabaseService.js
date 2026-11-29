@@ -216,6 +216,33 @@ const supabaseService = {
     if (!pool) return;
     try {
       await this.ensureRoutesColumns();
+
+      // Resolve cloud vehicle id using vehicle_registration_no to guarantee foreign key integrity
+      let cloudVehicleId = r.vehicle_id;
+      if (r.vehicle_registration_no) {
+        try {
+          const vCheck = await pool.query(
+            'SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM($1)) LIMIT 1',
+            [r.vehicle_registration_no]
+          );
+          if (vCheck.rows && vCheck.rows.length > 0) {
+            cloudVehicleId = vCheck.rows[0].id;
+          }
+        } catch (e) { }
+      }
+
+      // Check if cloudVehicleId actually exists in cloud vehicles table to prevent foreign key errors
+      if (cloudVehicleId) {
+        try {
+          const vExists = await pool.query('SELECT id FROM vehicles WHERE id = $1', [cloudVehicleId]);
+          if (!vExists.rows || vExists.rows.length === 0) {
+            cloudVehicleId = null;
+          }
+        } catch (e) {
+          cloudVehicleId = null;
+        }
+      }
+
       await pool.query(`
         INSERT INTO routes (
           id, vehicle_id, route_name, start_location_name, start_address, start_lat, start_lng,
@@ -254,7 +281,7 @@ const supabaseService = {
           operational_status = EXCLUDED.operational_status,
           updated_at = CURRENT_TIMESTAMP
       `, [
-        r.id, r.vehicle_id || null, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
+        r.id, cloudVehicleId || null, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
         r.end_location_name, r.end_address || '', r.end_lat, r.end_lng, r.total_distance_km, r.estimated_travel_time_min,
         r.overview_polyline || '', r.route_color || '#E60012', r.waypoints_json || '[]', r.toll_gates_json || '[]',
         r.alternative_routes_json || '[]', r.trip_date || null, r.start_trip_time || null, r.end_trip_time || null,
@@ -262,7 +289,13 @@ const supabaseService = {
         Number(r.total_toll_fee) || 0, Number(r.stoppages_count) || 0, Number(r.toll_gates_count) || 0, r.vehicle_registration_no || null,
         r.operational_status || 'stop'
       ]);
-      console.log(`[Supabase] Synced route ID ${r.id}: ${r.route_name}`);
+
+      // Synchronize sequence in PostgreSQL
+      try {
+        await pool.query("SELECT setval(pg_get_serial_sequence('routes', 'id'), COALESCE(max(id), 1)) FROM routes;");
+      } catch (e) { }
+
+      console.log(`[Supabase] Synced route ID ${r.id}: ${r.route_name} (Vehicle: ${r.vehicle_registration_no || cloudVehicleId})`);
     } catch (err) {
       console.error('[Supabase syncRoute Error]:', err.message);
     }
@@ -663,19 +696,54 @@ const supabaseService = {
 
       // 3. Sync Routes
       if (routeRes && routeRes.rows.length > 0) {
-        const insertRoute = localDb.prepare(`
-          INSERT OR REPLACE INTO routes (
+        const upsertRoute = localDb.prepare(`
+          INSERT INTO routes (
             id, vehicle_id, route_name, start_location_name, start_address, start_lat, start_lng,
             end_location_name, end_address, end_lat, end_lng, total_distance_km, estimated_travel_time_min,
             overview_polyline, route_color, waypoints_json, toll_gates_json, alternative_routes_json,
             trip_date, end_trip_date, start_trip_time, end_trip_time, is_active,
             total_toll_fee, stoppages_count, toll_gates_count, vehicle_registration_no, operational_status
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            vehicle_id = COALESCE(excluded.vehicle_id, routes.vehicle_id),
+            route_name = excluded.route_name,
+            start_location_name = excluded.start_location_name,
+            start_address = excluded.start_address,
+            start_lat = excluded.start_lat,
+            start_lng = excluded.start_lng,
+            end_location_name = excluded.end_location_name,
+            end_address = excluded.end_address,
+            end_lat = excluded.end_lat,
+            end_lng = excluded.end_lng,
+            total_distance_km = excluded.total_distance_km,
+            estimated_travel_time_min = excluded.estimated_travel_time_min,
+            overview_polyline = excluded.overview_polyline,
+            route_color = excluded.route_color,
+            waypoints_json = excluded.waypoints_json,
+            toll_gates_json = excluded.toll_gates_json,
+            alternative_routes_json = excluded.alternative_routes_json,
+            trip_date = excluded.trip_date,
+            end_trip_date = excluded.end_trip_date,
+            start_trip_time = excluded.start_trip_time,
+            end_trip_time = excluded.end_trip_time,
+            is_active = excluded.is_active,
+            total_toll_fee = excluded.total_toll_fee,
+            stoppages_count = excluded.stoppages_count,
+            toll_gates_count = excluded.toll_gates_count,
+            vehicle_registration_no = COALESCE(excluded.vehicle_registration_no, routes.vehicle_registration_no),
+            operational_status = excluded.operational_status,
+            updated_at = CURRENT_TIMESTAMP
         `);
         const syncRoutesTx = localDb.transaction((routes) => {
           for (const r of routes) {
-            insertRoute.run(
-              r.id, r.vehicle_id || null, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
+            // Reconnect local vehicle ID by registration number if available
+            let localVehId = r.vehicle_id || null;
+            if (r.vehicle_registration_no) {
+              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(r.vehicle_registration_no);
+              if (locV) localVehId = locV.id;
+            }
+            upsertRoute.run(
+              r.id, localVehId, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
               r.end_location_name, r.end_address || '', r.end_lat, r.end_lng, r.total_distance_km, r.estimated_travel_time_min,
               r.overview_polyline || '', r.route_color || '#E60012', r.waypoints_json || '[]', r.toll_gates_json || '[]',
               r.alternative_routes_json || '[]', r.trip_date || null, r.end_trip_date || r.trip_date || null, r.start_trip_time || null, r.end_trip_time || null,
@@ -686,6 +754,26 @@ const supabaseService = {
           }
         });
         syncRoutesTx(routeRes.rows);
+
+        // Reconcile and heal routes linkage in local database
+        try {
+          localDb.prepare(`
+            UPDATE routes SET vehicle_id = (
+              SELECT v.id FROM vehicles v 
+              WHERE LOWER(TRIM(v.registration_no)) = LOWER(TRIM(routes.vehicle_registration_no))
+              LIMIT 1
+            )
+            WHERE vehicle_registration_no IS NOT NULL 
+              AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles))
+          `).run();
+
+          localDb.prepare(`
+            UPDATE routes SET vehicle_registration_no = (
+              SELECT v.registration_no FROM vehicles v WHERE v.id = routes.vehicle_id
+            )
+            WHERE (vehicle_registration_no IS NULL OR vehicle_registration_no = '') AND vehicle_id IS NOT NULL
+          `).run();
+        } catch (_) { }
       }
 
       // 4. Sync Vehicle Allocations
@@ -806,12 +894,22 @@ const supabaseService = {
       localDb.pragma('wal_checkpoint(FULL)');
 
       // 7. Check if any local SQLite vehicles were created offline and push ONLY those missing
-      const supabaseRegs = new Set(vehRes.rows.map(v => v.registration_no));
+      const supabaseRegs = new Set((vehRes.rows || []).map(v => v.registration_no));
       const unsyncedVehs = localDb.prepare('SELECT * FROM vehicles').all().filter(v => !supabaseRegs.has(v.registration_no));
       if (unsyncedVehs.length > 0) {
         console.log(`>>> [Supabase Sync] Pushing ${unsyncedVehs.length} unsynced vehicles to Cloud Supabase...`);
         for (const uv of unsyncedVehs) {
           await this.syncVehicle(uv, localDb);
+        }
+      }
+
+      // Check if any local SQLite routes were created offline or manually, and push ONLY those missing
+      const supabaseRouteIds = new Set((routeRes.rows || []).map(r => r.id));
+      const unsyncedRoutes = localDb.prepare('SELECT * FROM routes').all().filter(r => !supabaseRouteIds.has(r.id));
+      if (unsyncedRoutes.length > 0) {
+        console.log(`>>> [Supabase Sync] Pushing ${unsyncedRoutes.length} unsynced routes to Cloud Supabase...`);
+        for (const ur of unsyncedRoutes) {
+          await this.syncRoute(ur);
         }
       }
 
