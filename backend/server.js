@@ -1172,7 +1172,13 @@ app.post('/api/vehicles', authenticateToken, requireAdmin, (req, res) => {
     ? db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id = ?').get(cleanReg, targetUserId)
     : db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id IS NULL').get(cleanReg);
   if (existing) {
-    return res.status(400).json({ error: `Vehicle with registration ${cleanReg} already exists for this selected user.` });
+    // If vehicle already exists for this user, reuse existing vehicle smoothly without error
+    const existingVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(existing.id);
+    return res.status(200).json({
+      message: `Vehicle with registration ${cleanReg} already exists and is ready for use.`,
+      vehicle: existingVehicle,
+      id: existing.id
+    });
   }
 
   const defaultLat = current_lat || 19.0760; // Mumbai default or provided
@@ -2624,21 +2630,38 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
       const currentVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
       const vehicleRegNo = (currentVehicle?.registration_no || `TRUCK-${vId}`).trim().toUpperCase();
 
-      // Clear previous routes/stoppages/tolls for this vehicle in SQLite
-      // Also clean any unlinked orphaned routes matching this vehicle's registration
+      // Clear previous routes/stoppages/tolls for this vehicle ONLY on incoming batch dates
+      // This permanently preserves all trips on other dates for the same vehicle without data loss!
+      const incomingDates = Array.from(new Set(vTrips.map(t => t.sD).filter(Boolean)));
+      if (incomingDates.length > 0) {
+        const placeholders = incomingDates.map(() => '?').join(',');
+        db.prepare(`
+          DELETE FROM stoppages WHERE route_id IN (
+            SELECT id FROM routes 
+            WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+              AND trip_date IN (${placeholders})
+          )
+        `).run(vId, vehicleRegNo, ...incomingDates);
+
+        db.prepare(`
+          DELETE FROM manual_toll_gates WHERE route_id IN (
+            SELECT id FROM routes 
+            WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+              AND trip_date IN (${placeholders})
+          )
+        `).run(vId, vehicleRegNo, ...incomingDates);
+
+        db.prepare(`
+          DELETE FROM routes 
+          WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+            AND trip_date IN (${placeholders})
+        `).run(vId, vehicleRegNo, ...incomingDates);
+      }
+
+      // Mark older routes for this vehicle as inactive (is_active = 0) so the newest trip becomes active
       db.prepare(`
-        DELETE FROM stoppages WHERE route_id IN (
-          SELECT id FROM routes WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)) AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles)))
-        )
-      `).run(vId, vehicleRegNo);
-      db.prepare(`
-        DELETE FROM manual_toll_gates WHERE route_id IN (
-          SELECT id FROM routes WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)) AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles)))
-        )
-      `).run(vId, vehicleRegNo);
-      db.prepare('DELETE FROM fastag_transactions WHERE vehicle_id = ?').run(vId);
-      db.prepare(`
-        DELETE FROM routes WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)) AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles)))
+        UPDATE routes SET is_active = 0 
+        WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)))
       `).run(vId, vehicleRegNo);
 
       // Sort trips chronologically
@@ -2912,29 +2935,46 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     // Async sync created routes and vehicles to Supabase
     (async () => {
       try {
-        for (const [vId] of vehicleTripsMap.entries()) {
+        for (const [vId, vTrips] of vehicleTripsMap.entries()) {
           const updatedVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
           if (updatedVehicle) {
             await supabaseService.syncVehicle(updatedVehicle);
             try {
-              // Delete child rows first in Supabase to avoid foreign key constraint errors
-              await supabaseService.query(`
-                DELETE FROM stoppages WHERE route_id IN (
-                  SELECT id FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))
-                )
-              `, [vId, updatedVehicle.registration_no]);
-              await supabaseService.query(`
-                DELETE FROM manual_toll_gates WHERE route_id IN (
-                  SELECT id FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))
-                )
-              `, [vId, updatedVehicle.registration_no]);
-              await supabaseService.query(`
-                DELETE FROM vehicle_allocations WHERE route_id IN (
-                  SELECT id FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))
-                )
-              `, [vId, updatedVehicle.registration_no]);
+              const incomingDates = Array.from(new Set((vTrips || []).map(t => t.sD).filter(Boolean)));
+              if (incomingDates.length > 0) {
+                // Delete child rows first in Supabase for incoming dates only
+                await supabaseService.query(`
+                  DELETE FROM stoppages WHERE route_id IN (
+                    SELECT id FROM routes 
+                    WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2))))
+                      AND trip_date = ANY($3::text[])
+                  )
+                `, [vId, updatedVehicle.registration_no, incomingDates]);
+
+                await supabaseService.query(`
+                  DELETE FROM manual_toll_gates WHERE route_id IN (
+                    SELECT id FROM routes 
+                    WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2))))
+                      AND trip_date = ANY($3::text[])
+                  )
+                `, [vId, updatedVehicle.registration_no, incomingDates]);
+
+                await supabaseService.query(`
+                  DELETE FROM vehicle_allocations WHERE route_id IN (
+                    SELECT id FROM routes 
+                    WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2))))
+                      AND trip_date = ANY($3::text[])
+                  )
+                `, [vId, updatedVehicle.registration_no, incomingDates]);
+
+                await supabaseService.query(
+                  'DELETE FROM routes WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))) AND trip_date = ANY($3::text[])',
+                  [vId, updatedVehicle.registration_no, incomingDates]
+                );
+              }
+
               await supabaseService.query(
-                'DELETE FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
+                'UPDATE routes SET is_active = 0 WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
                 [vId, updatedVehicle.registration_no]
               );
             } catch (e) {

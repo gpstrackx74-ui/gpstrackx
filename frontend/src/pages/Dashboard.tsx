@@ -17,8 +17,65 @@ import {
   History,
   Calendar,
   X,
-  RefreshCw
+  RefreshCw,
+  AlertCircle,
+  Clock,
+  Filter
 } from 'lucide-react';
+
+function normalizeToYMD(rawDate?: string | null): string {
+  if (!rawDate) return '';
+  const str = String(rawDate).trim();
+  if (str.includes(',')) {
+    const p0 = str.split(',')[0].trim();
+    if (p0) return normalizeToYMD(p0);
+  }
+  const parts = str.split(/[-/]/);
+  if (parts.length === 3) {
+    if (parts[0].length === 4) {
+      return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+    }
+    if (parts[2].length === 4) {
+      return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+    }
+  }
+  if (str.includes('T')) {
+    return str.split('T')[0];
+  }
+  return str;
+}
+
+function formatToDMY(rawDate?: string | null): string {
+  if (!rawDate) return '';
+  const str = String(rawDate).trim();
+  if (str.includes(',')) {
+    const p0 = str.split(',')[0].trim();
+    if (p0) return formatToDMY(p0);
+  }
+  const parts = str.split(/[-/]/);
+  if (parts.length === 3) {
+    if (parts[0].length === 4) {
+      return `${parts[2].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[0]}`;
+    }
+    if (parts[2].length === 4) {
+      return `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[2]}`;
+    }
+  }
+  return str;
+}
+
+function timeToMinutes(timeStr?: string | null): number | null {
+  if (!timeStr) return null;
+  const s = String(timeStr).trim().toLowerCase();
+  const match = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?$/);
+  if (!match) return null;
+  let h = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  const ampm = match[3];
+  if (ampm === 'pm' && h < 12) h += 12;
+  if (ampm === 'am' && h === 12) h = 0;
+  return h * 60 + m;
+}
 
 interface DashboardProps {
   onNavigateTab: (tab: string) => void;
@@ -58,6 +115,91 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [vehicleHistoryTrips, setVehicleHistoryTrips] = useState<any[]>([]);
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [userVehicleTrips, setUserVehicleTrips] = useState<any[]>([]);
+
+  // Dedicated Vehicle & Date/Time Filter States for User Dashboard
+  const [filterVehicleId, setFilterVehicleId] = useState<number | null>(null);
+  const [filterVehicleTrips, setFilterVehicleTrips] = useState<any[]>([]);
+  const [filterStartDate, setFilterStartDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [filterStartTime, setFilterStartTime] = useState('12:00 AM');
+  const [filterEndDate, setFilterEndDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [filterEndTime, setFilterEndTime] = useState('11:59 PM');
+  const [selectedFilterTripId, setSelectedFilterTripId] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (vehicles.length > 0) {
+      if (!filterVehicleId || !vehicles.some(v => v.id === filterVehicleId)) {
+        setFilterVehicleId(vehicles[0].id);
+      }
+    } else {
+      setFilterVehicleId(null);
+      setFilterVehicleTrips([]);
+    }
+  }, [vehicles]);
+
+  useEffect(() => {
+    if (filterVehicleId) {
+      api.getVehicleTrips(filterVehicleId)
+        .then((trips) => {
+          const list = trips || [];
+          setFilterVehicleTrips(list);
+          if (list.length > 0) {
+            const latestTrip = list[0];
+            const d = normalizeToYMD(latestTrip.trip_date || (latestTrip.created_at ? latestTrip.created_at.split('T')[0] : ''));
+            if (d) {
+              setFilterStartDate(d);
+              setFilterEndDate(d);
+            }
+            if (latestTrip.start_trip_time) {
+              setFilterStartTime(latestTrip.start_trip_time);
+            }
+            if (latestTrip.end_trip_time) {
+              setFilterEndTime(latestTrip.end_trip_time);
+            }
+            setSelectedFilterTripId(latestTrip.id);
+          }
+        })
+        .catch(() => setFilterVehicleTrips([]));
+    }
+  }, [filterVehicleId]);
+
+  // Filter matching trips based on vehicle, date range and time range
+  const matchingFilterTrips = useMemo(() => {
+    if (!filterVehicleTrips || filterVehicleTrips.length === 0) return [];
+    const sDate = normalizeToYMD(filterStartDate);
+    const eDate = normalizeToYMD(filterEndDate) || sDate;
+    const filterStartMin = timeToMinutes(filterStartTime);
+    const filterEndMin = timeToMinutes(filterEndTime);
+
+    return filterVehicleTrips.filter((trip: any) => {
+      const tripSD = normalizeToYMD(trip.trip_date || (trip.created_at ? trip.created_at.split('T')[0] : ''));
+      const tripED = normalizeToYMD(trip.end_trip_date || trip.trip_date || tripSD);
+
+      // Date check
+      if (sDate && tripED && tripED < sDate) return false;
+      if (eDate && tripSD && tripSD > eDate) return false;
+
+      // Time check (when dates match and specific times are given)
+      if (sDate === eDate && tripSD === tripED && filterStartMin != null && filterEndMin != null) {
+        if (filterStartMin === 0 && filterEndMin >= 1439) return true;
+        const tripSMin = timeToMinutes(trip.start_trip_time);
+        const tripEMin = timeToMinutes(trip.end_trip_time);
+        if (tripSMin != null && tripEMin != null) {
+          if (tripEMin < filterStartMin || tripSMin > filterEndMin) return false;
+        }
+      }
+
+      return true;
+    });
+  }, [filterVehicleTrips, filterStartDate, filterEndDate, filterStartTime, filterEndTime]);
+
+  const currentMatchingTrip = useMemo(() => {
+    if (matchingFilterTrips.length === 0) return null;
+    return matchingFilterTrips.find(t => t.id === selectedFilterTripId) || matchingFilterTrips[0];
+  }, [matchingFilterTrips, selectedFilterTripId]);
+
+  const selectedFilterVehicle = useMemo(() => {
+    return vehicles.find(v => v.id === filterVehicleId) || vehicles[0] || null;
+  }, [vehicles, filterVehicleId]);
 
   const fetchData = async (overrideUserId?: number) => {
     try {
@@ -515,6 +657,243 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 {userActiveTab === 'vehicle' ? 'Live Telemetry Active' : 'Date-Wise Recorded Journeys'}
               </span>
             </div>
+          </div>
+        )}
+
+        {/* Date, Time & Vehicle Filter Bar (Requested by user below Assigned Vehicle / Trip History tabs) */}
+        {isUserMode && vehicles.length > 0 && (
+          <div className="px-4 sm:px-6 py-4 bg-slate-50/70 border-b border-slate-200/80 space-y-3">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              {/* Left: Vehicle Selector Dropdown */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-black text-slate-700 whitespace-nowrap flex items-center gap-1.5">
+                  <Truck className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Select Vehicle:</span>
+                </span>
+                <SearchableSelect
+                  options={vehicles.map(v => ({
+                    value: v.id,
+                    label: v.registration_no
+                  }))}
+                  value={filterVehicleId || (vehicles[0]?.id ?? '')}
+                  onChange={(val) => {
+                    const targetId = Number(val);
+                    setFilterVehicleId(targetId);
+                  }}
+                  placeholder="Select vehicle..."
+                  searchPlaceholder="Search vehicle number..."
+                  className="w-48 sm:w-56"
+                  buttonClassName="py-1.5 px-3 text-xs font-mono font-bold bg-white border-slate-300 shadow-2xs"
+                />
+              </div>
+
+              {/* Right: From Date/Time, To Date/Time & Presets */}
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Start Date & Time */}
+                <div className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-2xs text-xs">
+                  <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">Start:</span>
+                  <input
+                    type="date"
+                    value={filterStartDate}
+                    onChange={(e) => setFilterStartDate(e.target.value)}
+                    className="bg-transparent font-mono text-slate-800 focus:outline-none text-xs cursor-pointer"
+                    title="Start Date"
+                  />
+                  <span className="text-slate-300">|</span>
+                  <input
+                    type="text"
+                    value={filterStartTime}
+                    onChange={(e) => setFilterStartTime(e.target.value)}
+                    placeholder="12:00 AM"
+                    className="w-20 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
+                    title="Start / Loading Time"
+                  />
+                </div>
+
+                {/* End Date & Time */}
+                <div className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-2xs text-xs">
+                  <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">End:</span>
+                  <input
+                    type="date"
+                    value={filterEndDate}
+                    onChange={(e) => setFilterEndDate(e.target.value)}
+                    className="bg-transparent font-mono text-slate-800 focus:outline-none text-xs cursor-pointer"
+                    title="End Date"
+                  />
+                  <span className="text-slate-300">|</span>
+                  <input
+                    type="text"
+                    value={filterEndTime}
+                    onChange={(e) => setFilterEndTime(e.target.value)}
+                    placeholder="11:59 PM"
+                    className="w-20 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
+                    title="End / Unloading Time"
+                  />
+                </div>
+
+                {/* Quick Presets */}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const todayStr = new Date().toISOString().split('T')[0];
+                      setFilterStartDate(todayStr);
+                      setFilterEndDate(todayStr);
+                      setFilterStartTime('12:00 AM');
+                      setFilterEndTime('11:59 PM');
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
+                  >
+                    Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const now = new Date();
+                      const pastDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+                      const todayStr = now.toISOString().split('T')[0];
+                      setFilterStartDate(pastDate);
+                      setFilterEndDate(todayStr);
+                      setFilterStartTime('12:00 AM');
+                      setFilterEndTime('11:59 PM');
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
+                  >
+                    7 Days
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (filterVehicleTrips.length > 0) {
+                        const latest = filterVehicleTrips[0];
+                        const d = normalizeToYMD(latest.trip_date || (latest.created_at ? latest.created_at.split('T')[0] : ''));
+                        if (d) {
+                          setFilterStartDate(d);
+                          setFilterEndDate(d);
+                        }
+                        setFilterStartTime(latest.start_trip_time || '12:00 AM');
+                        setFilterEndTime(latest.end_trip_time || '11:59 PM');
+                        setSelectedFilterTripId(latest.id);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
+                  >
+                    Latest Trip
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Filter Result: Matching Trip Card OR No Trip Card */}
+            {currentMatchingTrip ? (
+              <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-slate-200/90 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1.5 flex-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-black text-slate-900 font-mono text-sm tracking-tight">
+                      {selectedFilterVehicle?.registration_no}
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      {currentMatchingTrip.is_active ? '● Active Trip' : 'Completed Trip'}
+                    </span>
+                    {matchingFilterTrips.length > 1 && (
+                      <div className="flex items-center gap-1 ml-1">
+                        {matchingFilterTrips.map((t, idx) => (
+                          <button
+                            key={t.id || idx}
+                            type="button"
+                            onClick={() => setSelectedFilterTripId(t.id)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono transition cursor-pointer ${
+                              t.id === currentMatchingTrip.id
+                                ? 'bg-red-600 text-white shadow-2xs'
+                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                            }`}
+                          >
+                            Trip #{idx + 1} ({t.start_trip_time || '08:00 AM'})
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <p className="font-extrabold text-xs text-slate-800 truncate">
+                    {currentMatchingTrip.route_name || `${currentMatchingTrip.start_location_name} → ${currentMatchingTrip.end_location_name}`}
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+                    <span className="flex items-center gap-1">
+                      <Calendar className="w-3 h-3 text-slate-400" />
+                      <span>Loading:</span>
+                      <strong className="text-slate-700">{formatToDMY(currentMatchingTrip.trip_date)} ({currentMatchingTrip.start_trip_time || '08:00 AM'})</strong>
+                    </span>
+                    <span className="flex items-center gap-1">
+                      <Calendar className="w-3 h-3 text-slate-400" />
+                      <span>Unloading:</span>
+                      <strong className="text-slate-700">{formatToDMY(currentMatchingTrip.end_trip_date || currentMatchingTrip.trip_date)} ({currentMatchingTrip.end_trip_time || '06:00 PM'})</strong>
+                    </span>
+                    <span>Distance: <strong className="text-slate-700">{currentMatchingTrip.total_distance_km || 0} KM</strong></span>
+                    <span>Duration: <strong className="text-slate-700">{currentMatchingTrip.estimated_travel_time_min ? `${Math.floor(currentMatchingTrip.estimated_travel_time_min / 60)}h ${currentMatchingTrip.estimated_travel_time_min % 60}m` : (currentMatchingTrip.duration_text || '-')}</strong></span>
+                  </div>
+                </div>
+
+                {/* Action Buttons */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedFilterVehicle) {
+                        onViewVehicle(selectedFilterVehicle.id, currentMatchingTrip, 'trip-history');
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-[#E60012] hover:bg-red-700 text-white text-xs font-black transition flex items-center gap-1.5 shadow-xs cursor-pointer"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-white" />
+                    <span>Map View</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedFilterVehicle) {
+                        handleOpenHistoryModal(selectedFilterVehicle);
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <History className="w-3.5 h-3.5 text-slate-500" />
+                    <span>History</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2.5 text-amber-900">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <div>
+                    <span className="font-bold">No trip found for {selectedFilterVehicle?.registration_no || 'selected vehicle'}</span> on {filterStartDate ? formatToDMY(filterStartDate) : 'selected date'} {filterStartTime !== '12:00 AM' ? `(${filterStartTime} - ${filterEndTime})` : ''}.
+                    <p className="text-[11px] text-amber-700 mt-0.5">No recorded journey was scheduled in this time slot.</p>
+                  </div>
+                </div>
+                {filterVehicleTrips.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const latest = filterVehicleTrips[0];
+                      const d = normalizeToYMD(latest.trip_date || (latest.created_at ? latest.created_at.split('T')[0] : ''));
+                      if (d) {
+                        setFilterStartDate(d);
+                        setFilterEndDate(d);
+                      }
+                      setFilterStartTime(latest.start_trip_time || '12:00 AM');
+                      setFilterEndTime(latest.end_trip_time || '11:59 PM');
+                      setSelectedFilterTripId(latest.id);
+                    }}
+                    className="shrink-0 px-3 py-1 bg-amber-200/80 hover:bg-amber-300 text-amber-900 rounded-lg font-bold text-xs transition cursor-pointer"
+                  >
+                    Show Latest Recorded Trip ({formatToDMY(filterVehicleTrips[0]?.trip_date)})
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

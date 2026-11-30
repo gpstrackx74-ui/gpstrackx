@@ -2936,15 +2936,13 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
                   { value: '', label: '-- Choose Vehicle --' },
                   ...vehicles.map(v => ({
                     value: String(v.id),
-                    label: v.registration_no,
-                    subLabel: v.name_model,
-                    badge: v.vehicle_type
+                    label: v.registration_no
                   }))
                 ]}
                 value={selectedVehicleId}
                 onChange={(val) => handleSelectVehicle(String(val))}
                 placeholder="-- Choose Vehicle --"
-                searchPlaceholder="Search vehicle number or model..."
+                searchPlaceholder="Search vehicle number..."
                 icon={<Truck className="w-4 h-4 text-slate-600" />}
                 className="w-full"
                 buttonClassName="bg-slate-50 border-slate-200 font-bold"

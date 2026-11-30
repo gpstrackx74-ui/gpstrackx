@@ -897,21 +897,19 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
                   {vehicle.registration_no}
                 </h2>
 
-                {/* Multi-vehicle quick switcher (Searchable) */}
+                {/* Multi-vehicle quick switcher (Searchable: shows only vehicle registration number) */}
                 {vehicleList.length > 1 && onSwitchVehicle && (
                   <SearchableSelect
                     options={vehicleList.map((v) => ({
                       value: v.id,
-                      label: v.registration_no,
-                      subLabel: v.name_model,
-                      badge: v.vehicle_type
+                      label: v.registration_no
                     }))}
                     value={vehicle.id}
                     onChange={(val) => onSwitchVehicle(Number(val))}
                     placeholder="Switch vehicle..."
-                    searchPlaceholder="Search vehicle number or model..."
+                    searchPlaceholder="Search vehicle number..."
                     icon={<Truck className="w-3.5 h-3.5 text-slate-500" />}
-                    className="w-48 sm:w-64"
+                    className="w-44 sm:w-56"
                     buttonClassName="py-1 px-2.5 text-xs font-mono font-bold"
                   />
                 )}
