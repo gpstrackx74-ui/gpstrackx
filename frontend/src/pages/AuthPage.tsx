@@ -183,7 +183,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               Sign In to GpsTrackX
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {isPasswordFlow ? 'Enter your registered email and password to sign in' : 'Enter your registered mobile number to receive a 4-digit SMS OTP'}
+              Sign in with your registered mobile number using SMS OTP or Password
             </p>
           </div>
 
@@ -202,176 +202,136 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             </div>
           )}
 
-          {/* SIGN IN FORM (UNIFIED DUAL-MODE: ADMIN EMAIL+PASSWORD vs USER PHONE+OTP) */}
-          {isPasswordFlow ? (
-              // Mode A: Password Flow (Admin Email/Mobile + Password)
-              <form onSubmit={handlePasswordLoginSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="login-password-identifier" className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Email or Mobile Number *
-                  </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                      {isEmailInput ? <Mail className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
-                    </div>
-                    <input
-                      id="login-password-identifier"
-                      type="text"
-                      required
-                      value={loginIdentifier}
-                      onChange={(e) => setLoginIdentifier(e.target.value)}
-                      placeholder="Email or phone"
-                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-white font-medium text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
-                    />
-                  </div>
-                </div>
+          {/* 1. Mobile Number or Email input (Common for both OTP and Password) */}
+          <div>
+            <label htmlFor="login-identifier" className="block text-xs font-bold text-slate-700 mb-1.5">
+              Mobile Number or Email *
+            </label>
+            <div className="relative">
+              <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                {isEmailInput ? <Mail className="w-4 h-4" /> : <Phone className="w-4 h-4" />}
+              </div>
+              <input
+                id="login-identifier"
+                type="text"
+                required
+                value={loginIdentifier}
+                onChange={(e) => {
+                  setLoginIdentifier(e.target.value);
+                  setIsOtpSent(false);
+                }}
+                placeholder="e.g. 9876543210 or user@gpstrackx.com"
+                className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-white font-medium text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
+              />
+            </div>
+          </div>
 
-                <div>
-                  <label htmlFor="login-password-input" className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Password *
-                  </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                      <Lock className="w-4 h-4" />
-                    </div>
-                    <input
-                      id="login-password-input"
-                      type={showLoginPassword ? 'text' : 'password'}
-                      required
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="Enter account password"
-                      className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 bg-white font-medium text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowLoginPassword(!showLoginPassword)}
-                      className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
-                    >
-                      {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
+          {/* OPTION 1: 4-Digit SMS OTP */}
+          <form onSubmit={handleOtpLoginSubmit} className="space-y-3 pt-1">
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label htmlFor="login-otp-code" className="block text-xs font-bold text-slate-700">
+                  Option 1: 4-Digit SMS OTP
+                </label>
                 <button
-                  type="submit"
-                  disabled={loading || !loginIdentifier.trim() || !loginPassword}
-                  className="w-full py-3 px-4 bg-[#E60012] hover:bg-[#CC0010] text-white font-extrabold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 mt-2"
+                  type="button"
+                  onClick={handleSendOtp}
+                  disabled={isSendingOtp || otpCountdown > 0 || !loginIdentifier.trim()}
+                  className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] rounded-lg shadow-2xs transition flex items-center gap-1 shrink-0 disabled:opacity-50 cursor-pointer"
                 >
-                  <KeyRound className="w-4 h-4 text-white" />
-                  <span>{loading ? 'Signing in...' : 'Sign In with Password'}</span>
-                </button>
-
-                <div className="text-center pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setUsePasswordMode(false);
-                      setError(null);
-                    }}
-                    className="text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer transition underline decoration-dotted"
-                  >
-                    Sign in with SMS OTP instead
-                  </button>
-                </div>
-              </form>
-            ) : (
-              // Mode B: SMS OTP Flow (User Mobile Number + SMS OTP)
-              <form onSubmit={handleOtpLoginSubmit} className="space-y-4">
-                <div>
-                  <label htmlFor="login-otp-identifier" className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Mobile Number *
-                  </label>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                        <Phone className="w-4 h-4" />
-                      </div>
-                      <input
-                        id="login-otp-identifier"
-                        type="text"
-                        required
-                        value={loginIdentifier}
-                        onChange={(e) => {
-                          setLoginIdentifier(e.target.value);
-                          setIsOtpSent(false);
-                        }}
-                        placeholder="e.g. 9876543210"
-                        className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-white font-medium text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleSendOtp}
-                      disabled={isSendingOtp || otpCountdown > 0 || !loginIdentifier.trim()}
-                      className="px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-2xs transition flex items-center gap-1.5 shrink-0 disabled:opacity-50 cursor-pointer"
-                    >
-                      {isSendingOtp ? (
-                        <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
-                      ) : (
-                        <Send className="w-3.5 h-3.5 text-emerald-400" />
-                      )}
-                      <span>{otpCountdown > 0 ? `${otpCountdown}s` : isOtpSent ? 'Resend' : 'Send OTP'}</span>
-                    </button>
-                  </div>
-                  {sentTargetPhone && isOtpSent && (
-                    <p className="text-[11px] text-emerald-700 font-semibold mt-1.5 flex items-center gap-1">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      <span>OTP sent to {sentTargetPhone} via SMS</span>
-                    </p>
+                  {isSendingOtp ? (
+                    <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                  ) : (
+                    <Send className="w-3 h-3 text-emerald-400" />
                   )}
-                </div>
-
-                <div>
-                  <label htmlFor="login-otp-code" className="block text-xs font-bold text-slate-700 mb-1.5">
-                    Enter 4-Digit SMS OTP *
-                  </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                      <KeyRound className="w-4 h-4" />
-                    </div>
-                    <input
-                      id="login-otp-code"
-                      type="text"
-                      inputMode="numeric"
-                      pattern="[0-9]*"
-                      maxLength={4}
-                      required
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
-                      placeholder="Enter 4-digit OTP"
-                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-white font-mono font-bold text-center tracking-[0.4em] text-base text-slate-900 placeholder:text-slate-400 placeholder:tracking-normal placeholder:font-sans placeholder:text-xs focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
-                    />
-                  </div>
-                  <p className="text-[10px] text-slate-400 mt-1">
-                    Check your mobile SMS inbox for the 4-digit verification code.
-                  </p>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={loading || !otpCode.trim() || otpCode.trim().length !== 4}
-                  className="w-full py-3 px-4 bg-[#E60012] hover:bg-[#CC0010] text-white font-extrabold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 mt-2"
-                >
-                  <CheckCircle2 className="w-4 h-4 text-emerald-300" />
-                  <span>{loading ? 'Verifying OTP...' : 'Verify OTP & Sign In'}</span>
+                  <span>{otpCountdown > 0 ? `Resend (${otpCountdown}s)` : isOtpSent ? 'Resend OTP' : 'Send OTP'}</span>
                 </button>
+              </div>
 
-                <div className="text-center pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setUsePasswordMode(true);
-                      setError(null);
-                    }}
-                    className="text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer transition underline decoration-dotted"
-                  >
-                    Sign in with Password instead
-                  </button>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                  <KeyRound className="w-4 h-4" />
                 </div>
-              </form>
-            )
-          }
+                <input
+                  id="login-otp-code"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={4}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 4))}
+                  placeholder="Enter 4-digit OTP"
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-slate-200 bg-white font-mono font-bold text-center tracking-[0.4em] text-base text-slate-900 placeholder:text-slate-400 placeholder:tracking-normal placeholder:font-sans placeholder:text-xs focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
+                />
+              </div>
+              {sentTargetPhone && isOtpSent && (
+                <p className="text-[11px] text-emerald-700 font-semibold mt-1 flex items-center gap-1">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span>OTP dispatched to {sentTargetPhone}</span>
+                </p>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading || !otpCode.trim() || otpCode.trim().length !== 4}
+              className="w-full py-2.5 px-4 bg-[#E60012] hover:bg-[#CC0010] text-white font-extrabold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
+            >
+              <CheckCircle2 className="w-4 h-4 text-emerald-300" />
+              <span>{loading ? 'Verifying OTP...' : 'Sign In with OTP'}</span>
+            </button>
+          </form>
+
+          {/* DIVIDER: OR SIGN IN WITH PASSWORD */}
+          <div className="relative my-3">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-slate-200" />
+            </div>
+            <div className="relative flex justify-center text-[10px] uppercase font-black tracking-wider text-slate-400">
+              <span className="bg-white px-3 border border-slate-200 rounded-full py-0.5">OR SIGN IN WITH PASSWORD</span>
+            </div>
+          </div>
+
+          {/* OPTION 2: ACCOUNT PASSWORD */}
+          <form onSubmit={handlePasswordLoginSubmit} className="space-y-3">
+            <div>
+              <label htmlFor="login-password-input" className="block text-xs font-bold text-slate-700 mb-1.5">
+                Option 2: Account Password
+              </label>
+              <div className="relative">
+                <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                  <Lock className="w-4 h-4" />
+                </div>
+                <input
+                  id="login-password-input"
+                  type={showLoginPassword ? 'text' : 'password'}
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  placeholder="Enter password set during user creation"
+                  className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 bg-white font-medium text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#E60012] focus:ring-2 focus:ring-[#E60012]/15 transition"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowLoginPassword(!showLoginPassword)}
+                  className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <p className="text-[10px] text-slate-400 mt-1">
+                Use the password entered when this user account was created by the admin.
+              </p>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading || !loginIdentifier.trim() || !loginPassword.trim()}
+              className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs rounded-xl shadow-xs transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40"
+            >
+              <KeyRound className="w-4 h-4 text-amber-400" />
+              <span>{loading ? 'Verifying Password...' : 'Sign In with Password'}</span>
+            </button>
+          </form>
 
           {/* Bottom Security Note */}
           <div className="pt-3 border-t border-slate-100 text-center">

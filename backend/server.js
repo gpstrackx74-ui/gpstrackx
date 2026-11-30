@@ -462,13 +462,7 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(401).json({ error: 'Invalid login credentials. Please check your email or mobile number.' });
   }
 
-  // STRICT REQUIREMENT:
-  // Admin can login with password, but regular fleet users must sign in via Phone Number & SMS OTP
-  if (user.role !== 'admin') {
-    return res.status(403).json({
-      error: 'User accounts must sign in using Mobile Number & SMS OTP.'
-    });
-  }
+
 
   let validPassword = false;
   try {
