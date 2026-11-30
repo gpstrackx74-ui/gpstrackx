@@ -5,6 +5,7 @@ import { Vehicle, AlternativeRoute, Stoppage, TollGate } from '../types';
 import { InteractiveMap } from '../components/InteractiveMap';
 import { LocationSearchInput } from '../components/LocationSearchInput';
 import { DMYDateInput, formatToDMY } from '../components/DMYDateInput';
+import { SearchableSelect } from '../components/SearchableSelect';
 import {
   detectRealTollsOnRoute,
   detectAllTollsOnRoute,
@@ -93,6 +94,8 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     totalRows: number;
     createdCount: number;
     restrictedCount: number;
+    vehiclesCount?: number;
+    vehicles?: string[];
     createdTrips: any[];
     restrictedTrips: any[];
     message?: string;
@@ -732,9 +735,9 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // 1. Validation: Vehicle must be selected
-    if (!selectedVehicleId) {
-      alert('कृपया पहले एक Target Vehicle सेलेक्ट करें (Please select a target vehicle from the dropdown first before importing trip Excel).');
+    // 1. Validation: Either a target vehicle or an allotted user must be selected
+    if (!selectedVehicleId && !allotUserId) {
+      alert('कृपया कम से कम एक Target Vehicle या User सेलेक्ट करें (Please select a Target Vehicle or User before importing trip Excel).');
       e.target.value = '';
       return;
     }
@@ -778,6 +781,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
 
         // Determine column indexes from header row in grid if available
         let headerRowIdx = 0;
+        let colIdxVehicle = -1;
         let colIdxLoadingDate = -1;
         let colIdxUnloadingDate = -1;
         let colIdxLoadingTime = -1;
@@ -788,10 +792,11 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
 
         for (let r = 0; r < Math.min(5, grid.length); r++) {
           const rowVals = (grid[r] || []).map((c: any) => String(c || '').toLowerCase().replace(/[^a-z0-9]/g, ''));
-          const hasDateHeader = rowVals.some(v => v.includes('loading') || v.includes('date') || v.includes('stop') || v.includes('start'));
+          const hasDateHeader = rowVals.some(v => v.includes('loading') || v.includes('date') || v.includes('stop') || v.includes('start') || v.includes('truck') || v.includes('vehicle'));
           if (hasDateHeader) {
             headerRowIdx = r;
             rowVals.forEach((v, cIdx) => {
+              if (colIdxVehicle === -1 && (v === 'truck' || v === 'vehicle' || v === 'truckno' || v === 'vehicleno' || v === 'trucknumber' || v === 'vehiclenumber' || v === 'registrationno' || v === 'regno' || v.includes('truck') || v.includes('vehicle') || v.includes('gadi'))) colIdxVehicle = cIdx;
               if (colIdxLoadingDate === -1 && (v === 'startdate' || v === 'loadingdate' || v === 'dateofloading' || v === 'fromdate' || v === 'tripdate' || (v.includes('start') && v.includes('date')) || (v.includes('loading') && v.includes('date')))) colIdxLoadingDate = cIdx;
               if (colIdxUnloadingDate === -1 && (v === 'enddate' || v === 'unloadingdate' || v === 'dateofunloading' || v === 'todate' || v === 'endtripdate' || (v.includes('end') && v.includes('date')) || (v.includes('unloading') && v.includes('date')))) colIdxUnloadingDate = cIdx;
               if (colIdxLoadingTime === -1 && (v === 'starttime' || v === 'loadingtime' || v === 'fromtime' || v === 'dispatchtime' || (v.includes('start') && v.includes('time')) || (v.includes('loading') && v.includes('time')))) colIdxLoadingTime = cIdx;
@@ -830,6 +835,13 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
           // Skip completely empty rows
           const hasAnyVal = gRow.some((c: any) => String(c).trim() !== '') || Object.values(objRow).filter(v => v !== objRow._raw).some((v: any) => String(v).trim() !== '');
           if (!hasAnyVal) continue;
+
+          // 0. Vehicle / Truck Number
+          let rawColVeh = colIdxVehicle !== -1 && gRow[colIdxVehicle] !== undefined && String(gRow[colIdxVehicle]).trim() !== '' ? (gRowRaw[colIdxVehicle] !== undefined ? gRowRaw[colIdxVehicle] : gRow[colIdxVehicle]) : undefined;
+          if (rawColVeh === undefined) {
+            rawColVeh = findExcelProp(objRow, ['vehicleno', 'truckno', 'vehiclenumber', 'trucknumber', 'registrationno', 'regno', 'vehicle', 'truck', 'gadi']);
+          }
+          const rowVehClean = rawColVeh ? String(rawColVeh).replace(/[\s-]/g, '').toUpperCase() : undefined;
 
           // 1. Loading / Start Date
           let rawColA = gRow[colIdxLoadingDate] !== undefined && String(gRow[colIdxLoadingDate]).trim() !== '' ? (gRowRaw[colIdxLoadingDate] !== undefined ? gRowRaw[colIdxLoadingDate] : gRow[colIdxLoadingDate]) : undefined;
@@ -891,6 +903,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
 
           if (pStartD) {
             parsedTrips.push({
+              vehicle_registration_no: rowVehClean,
               start_date: pStartD,
               loading_date: pStartD,
               trip_date: pStartD,
@@ -936,10 +949,9 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
           tollGates: r.tollGates
         }));
 
-        // Call backend API to batch create all trips with collision restriction
-        // Note: Default / manual form start/end dates & times are completely ignored as requested!
+        // Call backend API to batch create all trips across vehicles with 0 collision restrictions
         const res = await api.batchImportTrips({
-          vehicle_id: parseInt(selectedVehicleId),
+          vehicle_id: selectedVehicleId ? parseInt(selectedVehicleId) : undefined,
           assigned_user_id: allotUserId ? parseInt(allotUserId) : undefined,
           route_name: corridorNameInput.trim() || `${startPoint.name} to ${endPoint.name}`,
           start_location_name: startPoint.name,
@@ -960,13 +972,21 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
 
         setBatchImportResult(res);
 
+        // Refresh vehicles list so any newly created vehicle appears immediately in dropdowns
+        api.getVehicles().then(vehs => {
+          if (vehs) setVehicles(vehs);
+        }).catch(() => {});
+
         if (res.createdCount > 0) {
+          const vehSummary = res.vehicles && res.vehicles.length > 0
+            ? res.vehicles.join(', ')
+            : (targetVehicle?.registration_no || selectedVehicleId);
           setScheduleImportSuccessMsg(
-            `✓ ${res.createdCount} Trips successfully created! (Trip history added for ${targetVehicle?.registration_no || selectedVehicleId})`
+            `✓ ${res.createdCount} Trips successfully created across ${res.vehiclesCount || 1} vehicle(s)! (${vehSummary})`
           );
         } else {
           setScheduleImportSuccessMsg(
-            `Trips already exist for this vehicle in the selected time slots.`
+            res.message || 'Trips created successfully.'
           );
         }
       } catch (err: any) {
@@ -2909,50 +2929,56 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
             {/* Vehicle Selection */}
             <div className="space-y-1">
               <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                Vehicle Unit
+                Vehicle Unit (Searchable)
               </label>
-              <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200">
-                <Truck className="w-4 h-4 text-slate-600 shrink-0" />
-                <select
-                  value={selectedVehicleId}
-                  onChange={(e) => handleSelectVehicle(e.target.value)}
-                  className="w-full bg-transparent text-xs font-bold text-slate-900 focus:outline-none cursor-pointer truncate"
-                >
-                  <option value="">-- Choose Vehicle --</option>
-                  {vehicles.map(v => (
-                    <option key={v.id} value={v.id}>
-                      {v.registration_no} • {v.name_model}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <SearchableSelect
+                options={[
+                  { value: '', label: '-- Choose Vehicle --' },
+                  ...vehicles.map(v => ({
+                    value: String(v.id),
+                    label: v.registration_no,
+                    subLabel: v.name_model,
+                    badge: v.vehicle_type
+                  }))
+                ]}
+                value={selectedVehicleId}
+                onChange={(val) => handleSelectVehicle(String(val))}
+                placeholder="-- Choose Vehicle --"
+                searchPlaceholder="Search vehicle number or model..."
+                icon={<Truck className="w-4 h-4 text-slate-600" />}
+                className="w-full"
+                buttonClassName="bg-slate-50 border-slate-200 font-bold"
+              />
             </div>
 
             {/* Allot To User Account */}
             <div className="pt-2 border-t border-slate-100 space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  User Allocation
+                  User Allocation (Searchable)
                 </span>
                 <span className={`text-[10px] font-bold ${allotUserId ? 'text-emerald-600' : 'text-slate-400'}`}>
                   {allotUserId ? 'Assigned' : 'Optional'}
                 </span>
               </div>
-              <div className="flex items-center gap-2 bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 text-xs">
-                <UserCheck className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                <select
-                  value={allotUserId}
-                  onChange={(e) => setAllotUserId(e.target.value)}
-                  className="w-full bg-transparent text-xs font-bold text-slate-800 focus:outline-none cursor-pointer"
-                >
-                  <option value="">-- Select User to Allot --</option>
-                  {usersList.map(u => (
-                    <option key={u.id} value={u.id}>
-                      {u.name} ({u.email}) • {u.role === 'admin' ? 'Administrator' : 'Fleet User'}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              <SearchableSelect
+                options={[
+                  { value: '', label: '-- Select User to Allot --' },
+                  ...usersList.map(u => ({
+                    value: String(u.id),
+                    label: u.name,
+                    subLabel: `${u.company_name ? u.company_name + ' • ' : ''}${u.phone || u.email}`,
+                    badge: u.role === 'admin' ? 'Admin' : 'User'
+                  }))
+                ]}
+                value={allotUserId}
+                onChange={(val) => setAllotUserId(String(val))}
+                placeholder="-- Select User to Allot --"
+                searchPlaceholder="Search user name, company, or phone..."
+                icon={<UserCheck className="w-3.5 h-3.5 text-slate-500" />}
+                className="w-full"
+                buttonClassName="bg-slate-50 border-slate-200 font-bold"
+              />
             </div>
 
             <div className="border-t border-[#E60012]/10" />

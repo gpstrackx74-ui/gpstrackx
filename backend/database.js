@@ -55,7 +55,7 @@ function initializeDatabase() {
   db.exec(`
     CREATE TABLE IF NOT EXISTS vehicles (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      registration_no TEXT UNIQUE NOT NULL,
+      registration_no TEXT NOT NULL,
       name_model TEXT NOT NULL,
       vehicle_type TEXT NOT NULL,
       device_id TEXT,
@@ -137,15 +137,15 @@ function initializeDatabase() {
       db.exec("ALTER TABLE vehicles ADD COLUMN owner_name TEXT");
     }
 
-    // Migrate vehicles table if CHECK constraint does not include 'stop' and 'parking'
+    // Migrate vehicles table if schema still has UNIQUE on registration_no or does not include 'stop' status
     const vehSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='vehicles'").get();
-    if (vehSchema && vehSchema.sql && !vehSchema.sql.includes("'stop'")) {
-      console.log('[Database] Migrating vehicles table to support stop and parking status...');
+    if (vehSchema && vehSchema.sql && (vehSchema.sql.includes("registration_no TEXT UNIQUE") || !vehSchema.sql.includes("'stop'"))) {
+      console.log('[Database] Migrating vehicles table to support non-global-unique registration_no across multiple users and stop status...');
       db.pragma('foreign_keys = OFF');
       db.exec(`
         CREATE TABLE vehicles_new (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
-          registration_no TEXT UNIQUE NOT NULL,
+          registration_no TEXT NOT NULL,
           name_model TEXT NOT NULL,
           vehicle_type TEXT NOT NULL,
           device_id TEXT,
@@ -181,9 +181,32 @@ function initializeDatabase() {
         FROM vehicles;
         DROP TABLE vehicles;
         ALTER TABLE vehicles_new RENAME TO vehicles;
+        CREATE INDEX IF NOT EXISTS idx_vehicles_reg_user ON vehicles(registration_no, assigned_user_id);
+        CREATE INDEX IF NOT EXISTS idx_vehicles_reg ON vehicles(registration_no);
       `);
       db.pragma('foreign_keys = ON');
-      console.log('[Database] Vehicles table migration completed successfully!');
+      console.log('[Database] Vehicles table migration completed successfully: Multiple users can now have vehicles with the same registration number!');
+    }
+
+    // Clean up fake/auto-generated IMEIs (Only retain IMEIs officially registered in hardwareGpsDb)
+    try {
+      const { getAllDevices } = require('./hardwareGpsDb.js');
+      const validDevices = getAllDevices();
+      const validImeis = new Set((validDevices || []).map(d => String(d.imei).trim()));
+      const allVehsWithImei = db.prepare('SELECT id, imei_number FROM vehicles WHERE imei_number IS NOT NULL').all();
+      const clearStmt = db.prepare('UPDATE vehicles SET imei_number = NULL WHERE id = ?');
+      let clearedCount = 0;
+      for (const v of allVehsWithImei) {
+        if (!validImeis.has(String(v.imei_number).trim())) {
+          clearStmt.run(v.id);
+          clearedCount++;
+        }
+      }
+      if (clearedCount > 0) {
+        console.log(`[Database] Cleaned up ${clearedCount} fake/unregistered IMEIs from vehicles table.`);
+      }
+    } catch (e) {
+      console.warn('[Database IMEI Cleanup Warning]:', e.message);
     }
   } catch (e) {
     console.error('[Database Vehicles Migration Warning]:', e.message);

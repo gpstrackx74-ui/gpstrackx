@@ -839,7 +839,7 @@ app.get('/api/vehicles/:id/trips', authenticateToken, (req, res) => {
       FROM routes r
       LEFT JOIN vehicles v ON (r.vehicle_id = v.id OR (r.vehicle_registration_no IS NOT NULL AND v.registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
       WHERE r.vehicle_id = ?
-         OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = (SELECT LOWER(TRIM(registration_no)) FROM vehicles WHERE id = ?))
+         OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = (SELECT LOWER(TRIM(registration_no)) FROM vehicles WHERE id = ?) AND (r.vehicle_id IS NULL OR r.vehicle_id NOT IN (SELECT id FROM vehicles)))
       ORDER BY r.id DESC
     `).all(vehicleId, vehicleId);
 
@@ -1032,20 +1032,28 @@ app.get('/api/vehicles/:id', authenticateToken, (req, res) => {
     }
   }
 
-  // Get active route details (or fallback to latest recorded route for this vehicle)
-  let activeRoute = db.prepare(`
-    SELECT * FROM routes 
-    WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)))) 
-      AND is_active = 1
-    ORDER BY id DESC LIMIT 1
-  `).get(vehicleId, vehicle.registration_no || '');
+  // Get active route details for this specific vehicle ID (fallback to latest recorded route)
+  let activeRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1').get(vehicleId);
 
   if (!activeRoute) {
+    activeRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? ORDER BY id DESC LIMIT 1').get(vehicleId);
+  }
+
+  // Secondary fallback: if route was created with matching registration but unlinked vehicle_id
+  if (!activeRoute && vehicle.registration_no) {
     activeRoute = db.prepare(`
       SELECT * FROM routes 
-      WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)))
+      WHERE vehicle_registration_no IS NOT NULL 
+        AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))
+        AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles))
       ORDER BY id DESC LIMIT 1
-    `).get(vehicleId, vehicle.registration_no || '');
+    `).get(vehicle.registration_no);
+    if (activeRoute) {
+      // Re-link vehicle_id permanently
+      try {
+        db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?').run(vehicle.id, activeRoute.id);
+      } catch (_) {}
+    }
   }
 
   let stoppages = [];
@@ -1122,10 +1130,13 @@ app.post('/api/vehicles', authenticateToken, requireAdmin, (req, res) => {
     });
   }
 
-  // Check duplicate
-  const existing = db.prepare('SELECT id FROM vehicles WHERE registration_no = ?').get(cleanReg);
+  // Check duplicate ONLY for the same user (Different users are allowed to have the same vehicle number!)
+  const targetUserId = assigned_user_id ? parseInt(assigned_user_id) : null;
+  const existing = targetUserId
+    ? db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id = ?').get(cleanReg, targetUserId)
+    : db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id IS NULL').get(cleanReg);
   if (existing) {
-    return res.status(400).json({ error: `Vehicle with registration ${cleanReg} already exists.` });
+    return res.status(400).json({ error: `Vehicle with registration ${cleanReg} already exists for this selected user.` });
   }
 
   const defaultLat = current_lat || 19.0760; // Mumbai default or provided
@@ -1144,8 +1155,8 @@ app.post('/api/vehicles', authenticateToken, requireAdmin, (req, res) => {
       name_model.trim(),
       vehicle_type,
       device_id ? device_id.trim() : `GPS-TRK-${Date.now().toString().slice(-6)}`,
-      imei_number ? imei_number.trim() : `86420904${Math.floor(1000000 + Math.random() * 9000000)}`,
-      chassis_number ? chassis_number.trim().toUpperCase() : `MB1T${Math.floor(100000 + Math.random() * 900000)}`,
+      imei_number && String(imei_number).trim() ? String(imei_number).trim() : null,
+      chassis_number && String(chassis_number).trim() ? String(chassis_number).trim().toUpperCase() : null,
       fuel_type || 'Diesel',
       assigned_user_id ? parseInt(assigned_user_id) : null,
       status || 'active',
@@ -1207,6 +1218,15 @@ app.put('/api/vehicles/:id', authenticateToken, requireAdmin, (req, res) => {
     });
   }
 
+  // Check duplicate ONLY for the same user (excluding this vehicle itself)
+  const targetUserId = assigned_user_id ? parseInt(assigned_user_id) : null;
+  const existingOther = targetUserId
+    ? db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id = ? AND id != ?').get(cleanReg, targetUserId, vehicleId)
+    : db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id IS NULL AND id != ?').get(cleanReg, vehicleId);
+  if (existingOther) {
+    return res.status(400).json({ error: `Another vehicle with registration ${cleanReg} already exists for this selected user.` });
+  }
+
   try {
     const safeStatus = status || 'active';
     let targetSpeed = (vehicle && vehicle.current_speed) || 0;
@@ -1237,8 +1257,8 @@ app.put('/api/vehicles/:id', authenticateToken, requireAdmin, (req, res) => {
       name_model.trim(),
       vehicle_type,
       device_id ? device_id.trim() : (vehicle.device_id || `GPS-TRK-${vehicleId}`),
-      imei_number,
-      chassis_number,
+      imei_number && String(imei_number).trim() ? String(imei_number).trim() : null,
+      chassis_number && String(chassis_number).trim() ? String(chassis_number).trim().toUpperCase() : null,
       fuel_type,
       assigned_user_id ? parseInt(assigned_user_id) : null,
       max_speed_limit ? parseFloat(max_speed_limit) : 80,
@@ -1511,8 +1531,17 @@ async function processSingleFleetImport(item, adminUserId) {
     }
   }
 
-  // 2. Resolve or Create Vehicle (Using Indexed Search)
-  let targetVehicle = db.prepare('SELECT * FROM vehicles WHERE registration_no = ?').get(cleanReg);
+  // 2. Resolve or Create Vehicle for this specific user
+  let targetVehicle = db.prepare('SELECT * FROM vehicles WHERE UPPER(REPLACE(REPLACE(registration_no, "-", ""), " ", "")) = ? AND assigned_user_id = ?').get(cleanReg, targetUser.id);
+  if (!targetVehicle) {
+    // Check if an unassigned vehicle exists with this registration
+    targetVehicle = db.prepare('SELECT * FROM vehicles WHERE UPPER(REPLACE(REPLACE(registration_no, "-", ""), " ", "")) = ? AND assigned_user_id IS NULL').get(cleanReg);
+    if (targetVehicle) {
+      db.prepare('UPDATE vehicles SET assigned_user_id = ?, owner_name = COALESCE(?, owner_name) WHERE id = ?').run(targetUser.id, ownerName, targetVehicle.id);
+      targetVehicle.assigned_user_id = targetUser.id;
+      if (ownerName) targetVehicle.owner_name = ownerName;
+    }
+  }
 
   if (!targetVehicle) {
     const vehInsert = db.prepare(`
@@ -2279,7 +2308,7 @@ app.post('/api/routes/calculate', authenticateToken, requireAdmin, async (req, r
 
 // ---------------- BATCH IMPORT MULTI-ROW TRIPS FROM EXCEL ---------------- //
 // Admin imports Excel with multiple loading/unloading dates, times, and stoppages.
-// Creates a distinct trip history for each row with time collision restriction.
+// Creates trip history across one or multiple vehicles with 0 overlap collision errors.
 app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, async (req, res) => {
   const {
     vehicle_id,
@@ -2301,8 +2330,8 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     trips = []
   } = req.body;
 
-  if (!vehicle_id) {
-    return res.status(400).json({ error: 'Target vehicle ID is required.' });
+  if (!vehicle_id && !assigned_user_id) {
+    return res.status(400).json({ error: 'Please select a User or Target Vehicle.' });
   }
   if (!start_location_name || !end_location_name) {
     return res.status(400).json({ error: 'Origin and destination route points are required.' });
@@ -2311,16 +2340,11 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     return res.status(400).json({ error: 'No trip records found in the uploaded Excel data.' });
   }
 
-  const vehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
-  if (!vehicle) {
-    return res.status(404).json({ error: 'Target vehicle not found.' });
-  }
+  const defaultVehicle = vehicle_id ? db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id) : null;
+  const targetUser = assigned_user_id ? db.prepare('SELECT id, name FROM users WHERE id = ?').get(parseInt(assigned_user_id)) : null;
 
-  const vehicleRegNo = vehicle.registration_no || `TRUCK-${vehicle_id}`;
-
-  // If assigned_user_id is provided, update vehicle assignment
-  if (assigned_user_id) {
-    db.prepare('UPDATE vehicles SET assigned_user_id = ? WHERE id = ?').run(parseInt(assigned_user_id), vehicle_id);
+  if (defaultVehicle && assigned_user_id) {
+    db.prepare('UPDATE vehicles SET assigned_user_id = ? WHERE id = ?').run(parseInt(assigned_user_id), defaultVehicle.id);
   }
 
   // Parse polyline coordinates for generating stoppages if needed
@@ -2338,13 +2362,6 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
   const polylineStr = typeof overview_polyline === 'string' ? overview_polyline : JSON.stringify(overview_polyline || []);
   const tollGatesJson = JSON.stringify(toll_gates || []);
   const altRoutesJson = JSON.stringify(alternative_routes || []);
-
-  // Fetch all existing trips for this vehicle to check time collisions (if needed)
-  const existingRoutes = db.prepare(`
-    SELECT id, trip_date, end_trip_date, start_trip_time, end_trip_time 
-    FROM routes 
-    WHERE vehicle_id = ?
-  `).all(vehicle_id);
 
   // Helper to normalize any date input (YYYY-MM-DD, M/D/YYYY, D/M/YYYY, Excel serial, etc.) to strict YYYY-MM-DD
   function normalizeToYMD(val) {
@@ -2425,7 +2442,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     return '00:00';
   }
 
-  // Helper to parse interval in milliseconds using absolute UTC timestamps
+  // Helper to parse interval in milliseconds
   function parseInterval(tripDate, endTripDate, startTime, endTime) {
     const sDate = normalizeToYMD(tripDate);
     const eDate = normalizeToYMD(endTripDate || tripDate) || sDate;
@@ -2440,7 +2457,6 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     const [eH, eMin] = (eTime || '23:59').split(':').map(Number);
     let endMs = Date.UTC(eY || 2026, (eM || 1) - 1, eD || 1, eH || 0, eMin || 0, 0);
 
-    // If start date and end date are identical, but end time <= start time (e.g. 19:00 to 02:00 overnight trip)
     if (endMs <= startMs && sDate === eDate) {
       endMs += 24 * 60 * 60 * 1000;
     } else if (endMs <= startMs) {
@@ -2450,34 +2466,12 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     return { startMs, endMs, sDate, eDate, sTime, eTime };
   }
 
-  // Helper to check if two trips on the EXACT SAME DATE overlap in time
-  function isSameDateOverlap(dateA, startA, endA, dateB, startB, endB) {
-    if (!dateA || !dateB) return false;
-    // Overlap restriction ONLY applies if the calendar date is the EXACT SAME
-    if (dateA !== dateB) return false;
-
-    const toMins = (t) => {
-      const parts = String(t || '00:00').split(':').map(Number);
-      return (parts[0] || 0) * 60 + (parts[1] || 0);
-    };
-
-    const sA = toMins(startA);
-    let eA = toMins(endA);
-    if (eA <= sA) eA += 1440; // overnight trip
-
-    const sB = toMins(startB);
-    let eB = toMins(endB);
-    if (eB <= sB) eB += 1440;
-
-    return sA < eB && eA > sB;
-  }
-
+  // Cache to resolve or auto-create vehicles
+  const vehicleMap = new Map(); // cleanReg -> vehicle row
   const acceptedTrips = [];
-  const restrictedTrips = [];
 
-  // Check each incoming trip row:
-  // User Requirement: "bs ye check krne h ki agr same date k start aur end time k bich me already bn chuka h trip to us time k bich me repeat same vehicle ka trip create nhi krna h other wise baaki case me create kr dena erro nhi show krna h bs itna hi check krna h"
-  trips.forEach((t, idx) => {
+  for (let idx = 0; idx < trips.length; idx++) {
+    const t = trips[idx];
     const rowNum = idx + 1;
     const rawSD = t.start_date || t.startDate || t.loading_date || t.trip_date || t.date || '';
     const rawED = t.end_date || t.endDate || t.unloading_date || t.end_trip_date || rawSD;
@@ -2490,33 +2484,68 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     const sT = currentInterval.sTime;
     const eT = currentInterval.eTime;
 
-    if (!sD) {
-      restrictedTrips.push({
-        row: rowNum,
-        loading_date: rawSD,
-        loading_time: rawST,
-        unloading_date: rawED,
-        unloading_time: rawET,
-        reason: 'Date is missing'
-      });
-      return;
+    if (!sD) continue; // Skip only if no valid date
+
+    // Determine target vehicle registration for this row
+    const rawVeh = t.vehicle_registration_no || t.vehicle_no || t.truck_no || t.truck_number || t.vehicle_number || t.registration_no || t.reg_no || (defaultVehicle ? defaultVehicle.registration_no : '');
+    const cleanReg = String(rawVeh || '').trim().toUpperCase();
+    if (!cleanReg) continue;
+
+    let targetVeh = vehicleMap.get(cleanReg);
+    if (!targetVeh) {
+      if (targetUser) {
+        targetVeh = db.prepare('SELECT * FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id = ?').get(cleanReg, targetUser.id);
+        if (!targetVeh) {
+          targetVeh = db.prepare('SELECT * FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) AND assigned_user_id IS NULL').get(cleanReg);
+          if (targetVeh) {
+            db.prepare('UPDATE vehicles SET assigned_user_id = ? WHERE id = ?').run(targetUser.id, targetVeh.id);
+            targetVeh.assigned_user_id = targetUser.id;
+          }
+        }
+      }
+      if (!targetVeh && defaultVehicle && defaultVehicle.registration_no.toUpperCase() === cleanReg) {
+        targetVeh = defaultVehicle;
+      }
+      if (!targetVeh && !targetUser) {
+        targetVeh = db.prepare('SELECT * FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(cleanReg);
+      }
+      // If still not found, auto-create the vehicle! (No fake IMEI)
+      if (!targetVeh && cleanReg) {
+        const newVehInsert = db.prepare(`
+          INSERT INTO vehicles (
+            registration_no, name_model, vehicle_type, fuel_type, assigned_user_id, status, current_speed, max_speed_limit, current_lat, current_lng, axle_type
+          ) VALUES (?, ?, ?, ?, ?, 'stop', 0, 80, ?, ?, '3-Axle Rigid')
+        `).run(
+          cleanReg,
+          `Commercial Truck (${cleanReg})`,
+          'Commercial Truck (HCV / 3-Axle Truck)',
+          'Diesel',
+          targetUser ? targetUser.id : null,
+          Number(start_lat || 21.2514),
+          Number(start_lng || 81.6296)
+        );
+        targetVeh = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(newVehInsert.lastInsertRowid);
+        if (targetUser) {
+          try {
+            db.prepare(`
+              INSERT INTO vehicle_allocations (vehicle_id, user_id, allocated_by, allocation_status, notes)
+              VALUES (?, ?, ?, 'ACTIVE', 'Auto-created via Route Planner Excel')
+            `).run(targetVeh.id, targetUser.id, req.user.id);
+          } catch (_) { }
+        }
+        supabaseService.syncVehicle(targetVeh);
+      }
+      if (targetVeh) vehicleMap.set(cleanReg, targetVeh);
     }
 
-    // Only skip if on the EXACT SAME DATE, a trip with overlapping start-to-end time already exists for this vehicle
-    const sameDateConflict = acceptedTrips.find(a => isSameDateOverlap(sD, sT, eT, a.sD, a.sT, a.eT));
+    if (!targetVeh) continue;
 
-    if (sameDateConflict) {
-      restrictedTrips.push({
-        row: rowNum,
-        sD, sT, eD, eT,
-        reason: `Trip on same date (${sD}) overlaps with Row ${sameDateConflict.row} (${sameDateConflict.sT} - ${sameDateConflict.eT})`
-      });
-      return;
-    }
-
-    // Valid: create trip
+    // ACCEPT EVERY ROW (0 Overlap Collisions / No trips skipped as explicitly requested!)
     acceptedTrips.push({
       row: rowNum,
+      vehicle: targetVeh,
+      vehicle_id: targetVeh.id,
+      vehicle_registration_no: targetVeh.registration_no,
       sD,
       eD,
       sT,
@@ -2527,242 +2556,249 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
       duration_text: t.duration_text || '',
       interval: currentInterval
     });
-  });
-
-  // Never throw 400 error even if all rows were repeats
-  if (acceptedTrips.length === 0) {
-    return res.json({
-      success: true,
-      message: 'All rows for this vehicle were in already existing time slots.',
-      totalRows: trips.length,
-      createdCount: 0,
-      restrictedCount: restrictedTrips.length,
-      restrictedTrips,
-      createdRoutes: []
-    });
   }
 
-  // Sort accepted trips chronologically
-  acceptedTrips.sort((a, b) => a.interval.startMs - b.interval.startMs);
+  if (acceptedTrips.length === 0) {
+    return res.status(400).json({ error: 'No valid trip rows found with date and vehicle in the uploaded Excel.' });
+  }
+
+  // Group trips by vehicle_id
+  const vehicleTripsMap = new Map();
+  for (const item of acceptedTrips) {
+    if (!vehicleTripsMap.has(item.vehicle_id)) {
+      vehicleTripsMap.set(item.vehicle_id, []);
+    }
+    vehicleTripsMap.get(item.vehicle_id).push(item);
+  }
 
   const createdRoutes = [];
 
   const batchTx = db.transaction(() => {
-    // Requirement: "अगर जैसे मेरा एक्सेल में अगर पाँच रो है तो पाँच ही रो का हिस्ट्री मेरे को बनाना है। एक्स्ट्रा नहीं लेना है। अगर चार है तो चार ही बनाना है।"
-    // Clear any previous routes/stoppages/tolls for this vehicle so only the exact imported Excel rows become its trip history!
-    db.prepare('DELETE FROM stoppages WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = ?)').run(vehicle_id);
-    db.prepare('DELETE FROM manual_toll_gates WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = ?)').run(vehicle_id);
-    db.prepare('DELETE FROM fastag_transactions WHERE vehicle_id = ?').run(vehicle_id);
-    db.prepare('DELETE FROM routes WHERE vehicle_id = ?').run(vehicle_id);
-
     const insertRouteStmt = db.prepare(`
       INSERT INTO routes (
         vehicle_id, route_name, start_location_name, start_address, start_lat, start_lng,
         end_location_name, end_address, end_lat, end_lng, total_distance_km, estimated_travel_time_min,
         overview_polyline, route_color, waypoints_json, toll_gates_json, alternative_routes_json,
         trip_date, end_trip_date, start_trip_time, end_trip_time, total_toll_fee, stoppages_count, toll_gates_count, is_active,
-        vehicle_registration_no
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        vehicle_registration_no, operational_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
-    acceptedTrips.forEach((tripItem, index) => {
-      // Requirement: All trips from Excel batch import are completed, none active!
-      // "और ट्रिप हिस्ट्री जो अपन हिस्ट्री देखेंगे उसमें से एक्टिव किसी को नहीं दिखाना है। सब कम्प्लीटेड रहेगा।"
-      const isActive = 0;
-      const durationMin = (tripItem.duration_min && Number(tripItem.duration_min) > 0)
-        ? Number(tripItem.duration_min)
-        : Math.max(15, Math.round((tripItem.interval.endMs - tripItem.interval.startMs) / (60 * 1000)));
-      const effectiveDistKm = tripItem.distance_km && Number(tripItem.distance_km) > 0 ? Number(tripItem.distance_km) : (Number(total_distance_km) || 0);
+    for (const [vId, vTrips] of vehicleTripsMap.entries()) {
+      // Clear previous routes/stoppages/tolls for this vehicle
+      db.prepare('DELETE FROM stoppages WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = ?)').run(vId);
+      db.prepare('DELETE FROM manual_toll_gates WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = ?)').run(vId);
+      db.prepare('DELETE FROM fastag_transactions WHERE vehicle_id = ?').run(vId);
+      db.prepare('DELETE FROM routes WHERE vehicle_id = ?').run(vId);
 
-      // Generate stoppages if stoppage count given (guaranteeing valid coordinates)
-      const tripStops = [];
-      if (tripItem.stoppages_count > 0) {
-        let coordsList = polylineCoords;
-        if (!coordsList || coordsList.length <= 1) {
-          if (start_lat && end_lat) {
-            coordsList = [
-              [Number(start_lat), Number(start_lng)],
-              [Number(end_lat), Number(end_lng)]
-            ];
+      // Sort trips chronologically
+      vTrips.sort((a, b) => a.interval.startMs - b.interval.startMs);
+
+      const currentVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
+      const vehicleRegNo = currentVehicle?.registration_no || `TRUCK-${vId}`;
+
+      vTrips.forEach((tripItem, index) => {
+        // The latest trip in the list is marked active (is_active = 1) so live map renders it immediately!
+        const isLatest = index === vTrips.length - 1;
+        const isActive = isLatest ? 1 : 0;
+        const opStatus = isLatest ? (currentVehicle?.status === 'moving' ? 'moving' : 'stop') : 'completed';
+
+        const durationMin = (tripItem.duration_min && Number(tripItem.duration_min) > 0)
+          ? Number(tripItem.duration_min)
+          : Math.max(15, Math.round((tripItem.interval.endMs - tripItem.interval.startMs) / (60 * 1000)));
+        const effectiveDistKm = tripItem.distance_km && Number(tripItem.distance_km) > 0 ? Number(tripItem.distance_km) : (Number(total_distance_km) || 0);
+
+        // Generate stoppages if stoppage count given
+        const tripStops = [];
+        if (tripItem.stoppages_count > 0) {
+          let coordsList = polylineCoords;
+          if (!coordsList || coordsList.length <= 1) {
+            if (start_lat && end_lat) {
+              coordsList = [
+                [Number(start_lat), Number(start_lng)],
+                [Number(end_lat), Number(end_lng)]
+              ];
+            }
+          }
+
+          for (let sIdx = 0; sIdx < tripItem.stoppages_count; sIdx++) {
+            const ratio = (sIdx + 1) / (tripItem.stoppages_count + 1);
+            let ptLat = Number(start_lat || 21.25);
+            let ptLng = Number(start_lng || 81.56);
+
+            if (coordsList && coordsList.length > 2) {
+              const pIdx = Math.min(coordsList.length - 1, Math.max(0, Math.floor(coordsList.length * ratio)));
+              ptLat = Array.isArray(coordsList[pIdx]) ? coordsList[pIdx][0] : coordsList[pIdx].lat;
+              ptLng = Array.isArray(coordsList[pIdx]) ? coordsList[pIdx][1] : coordsList[pIdx].lng;
+            } else if (start_lat && end_lat) {
+              ptLat = Number(start_lat) + ratio * (Number(end_lat) - Number(start_lat));
+              ptLng = Number(start_lng) + ratio * (Number(end_lng) - Number(start_lng));
+            }
+
+            tripStops.push({
+              id: sIdx + 1,
+              sequence_order: sIdx + 1,
+              name: `Transit Halt #${sIdx + 1}`,
+              address: `Highway Stoppage at ${ptLat.toFixed(4)}, ${ptLng.toFixed(4)}`,
+              lat: Number(ptLat.toFixed(5)),
+              lng: Number(ptLng.toFixed(5)),
+              duration: 15,
+              stop_duration_mins: 15
+            });
           }
         }
 
-        for (let sIdx = 0; sIdx < tripItem.stoppages_count; sIdx++) {
-          const ratio = (sIdx + 1) / (tripItem.stoppages_count + 1);
-          let ptLat = Number(start_lat || 21.25);
-          let ptLng = Number(start_lng || 81.56);
-
-          if (coordsList && coordsList.length > 2) {
-            const pIdx = Math.min(coordsList.length - 1, Math.max(0, Math.floor(coordsList.length * ratio)));
-            ptLat = Array.isArray(coordsList[pIdx]) ? coordsList[pIdx][0] : coordsList[pIdx].lat;
-            ptLng = Array.isArray(coordsList[pIdx]) ? coordsList[pIdx][1] : coordsList[pIdx].lng;
-          } else if (start_lat && end_lat) {
-            ptLat = Number(start_lat) + ratio * (Number(end_lat) - Number(start_lat));
-            ptLng = Number(start_lng) + ratio * (Number(end_lng) - Number(start_lng));
-          }
-
-          tripStops.push({
-            id: sIdx + 1,
-            sequence_order: sIdx + 1,
-            name: `Transit Halt #${sIdx + 1}`,
-            address: `Highway Stoppage at ${ptLat.toFixed(4)}, ${ptLng.toFixed(4)}`,
-            lat: Number(ptLat.toFixed(5)),
-            lng: Number(ptLng.toFixed(5)),
-            duration: 15,
-            stop_duration_mins: 15
+        let totalTollAmt = 0;
+        if (Array.isArray(toll_gates)) {
+          toll_gates.forEach(tg => {
+            totalTollAmt += Number(tg.charges || tg.truck_rate || 0);
           });
         }
-      }
 
-      // Compute total tolls
-      let totalTollAmt = 0;
-      if (Array.isArray(toll_gates)) {
-        toll_gates.forEach(tg => {
-          totalTollAmt += Number(tg.charges || tg.truck_rate || 0);
+        const resInsert = insertRouteStmt.run(
+          vId,
+          route_name || `${start_location_name} to ${end_location_name}`,
+          start_location_name,
+          start_address || '',
+          start_lat,
+          start_lng,
+          end_location_name,
+          end_address || '',
+          end_lat,
+          end_lng,
+          effectiveDistKm,
+          durationMin,
+          polylineStr,
+          route_color || '#EF4444',
+          JSON.stringify(tripStops),
+          tollGatesJson,
+          altRoutesJson,
+          tripItem.sD,
+          tripItem.eD,
+          tripItem.sT,
+          tripItem.eT,
+          totalTollAmt,
+          tripItem.stoppages_count,
+          toll_gates.length,
+          isActive,
+          vehicleRegNo,
+          opStatus
+        );
+
+        const routeId = resInsert.lastInsertRowid;
+
+        // Insert stoppages
+        if (tripStops.length > 0) {
+          const stopStmt = db.prepare(`
+            INSERT INTO stoppages (route_id, sequence_order, name, address, lat, lng, stop_duration_mins)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `);
+          tripStops.forEach((w, sIdx) => {
+            stopStmt.run(routeId, sIdx + 1, w.name, w.address || '', w.lat, w.lng, w.duration || 15);
+          });
+        }
+
+        // Insert manual tolls
+        if (toll_gates && Array.isArray(toll_gates)) {
+          const manualStmt = db.prepare(`
+            INSERT INTO manual_toll_gates (route_id, name, lat, lng, charges, toll_type)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `);
+          toll_gates.forEach(t => {
+            manualStmt.run(routeId, t.name, t.lat, t.lng, t.charges || 0, t.toll_type || 'FASTag ETC');
+          });
+        }
+
+        // Generate FASTag transactions
+        if (toll_gates && Array.isArray(toll_gates) && toll_gates.length > 0) {
+          const fastagInsert = db.prepare(`
+            INSERT INTO fastag_transactions (
+              transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
+              vehicle_class, route_id, toll_plaza_name, highway_name, lat, lng,
+              amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
+              lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+
+          let currentWalletBal = 25000.0;
+          const tagId = fastagService.generateTagId(vehicleRegNo);
+
+          toll_gates.forEach((tg, tIdx) => {
+            const tariff = fastagService.getTruckTollTariff(tg.lat, tg.lng, tg.name);
+            const amount = tg.charges && tg.charges > 0 ? tg.charges : tariff.truckRate;
+            const offsetMins = (tIdx + 1) * 45;
+            const crossingTime = fastagService.formatCrossingTimestamp(tripItem.sD, tripItem.sT, offsetMins);
+            const txnId = fastagService.generateTransactionId(crossingTime);
+            const netcRef = fastagService.generateNetcReference(crossingTime);
+            const balBefore = currentWalletBal;
+            currentWalletBal = Math.max(0, currentWalletBal - amount);
+
+            fastagInsert.run(
+              txnId,
+              netcRef,
+              tagId,
+              vId,
+              vehicleRegNo,
+              'Commercial Truck (HCV / 3-Axle Truck)',
+              routeId,
+              tariff.officialName,
+              tariff.highway,
+              Number(tg.lat || 0),
+              Number(tg.lng || 0),
+              amount,
+              amount,
+              0,
+              tariff.concessionaire,
+              tariff.gstin,
+              `Lane 0${(tIdx % 4) + 1} - Dedicated FASTag ETC`,
+              'SUCCESS',
+              crossingTime,
+              balBefore,
+              currentWalletBal
+            );
+          });
+        }
+
+        createdRoutes.push({
+          id: routeId,
+          vehicle_id: vId,
+          vehicle_registration_no: vehicleRegNo,
+          row: tripItem.row,
+          trip_date: tripItem.sD,
+          end_trip_date: tripItem.eD,
+          start_trip_time: tripItem.sT,
+          end_trip_time: tripItem.eT,
+          stoppages_count: tripItem.stoppages_count,
+          total_distance_km: effectiveDistKm,
+          estimated_travel_time_min: durationMin,
+          duration_text: tripItem.duration_text || (durationMin ? `${Math.floor(durationMin / 60)} hour ${durationMin % 60} min` : '-'),
+          is_active: isActive,
+          operational_status: opStatus
         });
-      }
+      });
 
-      const resInsert = insertRouteStmt.run(
-        vehicle_id,
-        route_name || `${start_location_name} to ${end_location_name}`,
-        start_location_name,
-        start_address || '',
+      // Update vehicle coordinates, status, and times from the latest trip
+      const latestTrip = vTrips[vTrips.length - 1];
+      db.prepare(`
+        UPDATE vehicles SET 
+          current_lat = ?, 
+          current_lng = ?, 
+          status = 'stop',
+          current_speed = 0,
+          start_trip_time = ?,
+          end_trip_time = ?,
+          stoppages_count = ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(
         start_lat,
         start_lng,
-        end_location_name,
-        end_address || '',
-        end_lat,
-        end_lng,
-        effectiveDistKm,
-        durationMin,
-        polylineStr,
-        route_color || '#EF4444',
-        JSON.stringify(tripStops),
-        tollGatesJson,
-        altRoutesJson,
-        tripItem.sD,
-        tripItem.eD,
-        tripItem.sT,
-        tripItem.eT,
-        totalTollAmt,
-        tripItem.stoppages_count,
-        toll_gates.length,
-        isActive,
-        vehicleRegNo
+        latestTrip.sT,
+        latestTrip.eT,
+        latestTrip.stoppages_count,
+        vId
       );
-
-      const routeId = resInsert.lastInsertRowid;
-
-      // Insert stoppages into stoppages table
-      if (tripStops.length > 0) {
-        const stopStmt = db.prepare(`
-          INSERT INTO stoppages (route_id, sequence_order, name, address, lat, lng, stop_duration_mins)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `);
-        tripStops.forEach((w, sIdx) => {
-          stopStmt.run(routeId, sIdx + 1, w.name, w.address || '', w.lat, w.lng, w.duration || 15);
-        });
-      }
-
-      // Insert manual tolls
-      if (toll_gates && Array.isArray(toll_gates)) {
-        const manualStmt = db.prepare(`
-          INSERT INTO manual_toll_gates (route_id, name, lat, lng, charges, toll_type)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `);
-        toll_gates.forEach(t => {
-          manualStmt.run(routeId, t.name, t.lat, t.lng, t.charges || 0, t.toll_type || 'FASTag ETC');
-        });
-      }
-
-      // Generate FASTag transactions for this trip
-      if (toll_gates && Array.isArray(toll_gates) && toll_gates.length > 0) {
-        const fastagInsert = db.prepare(`
-          INSERT INTO fastag_transactions (
-            transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
-            vehicle_class, route_id, toll_plaza_name, highway_name, lat, lng,
-            amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
-            lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-
-        let currentWalletBal = 25000.0;
-        const tagId = fastagService.generateTagId(vehicleRegNo);
-
-        toll_gates.forEach((tg, tIdx) => {
-          const tariff = fastagService.getTruckTollTariff(tg.lat, tg.lng, tg.name);
-          const amount = tg.charges && tg.charges > 0 ? tg.charges : tariff.truckRate;
-          const offsetMins = (tIdx + 1) * 45;
-          const crossingTime = fastagService.formatCrossingTimestamp(tripItem.sD, tripItem.sT, offsetMins);
-          const txnId = fastagService.generateTransactionId(crossingTime);
-          const netcRef = fastagService.generateNetcReference(crossingTime);
-          const balBefore = currentWalletBal;
-          currentWalletBal = Math.max(0, currentWalletBal - amount);
-
-          fastagInsert.run(
-            txnId,
-            netcRef,
-            tagId,
-            vehicle_id,
-            vehicleRegNo,
-            'Commercial Truck (HCV / 3-Axle Truck)',
-            routeId,
-            tariff.officialName,
-            tariff.highway,
-            Number(tg.lat || 0),
-            Number(tg.lng || 0),
-            amount,
-            amount,
-            0,
-            tariff.concessionaire,
-            tariff.gstin,
-            `Lane 0${(tIdx % 4) + 1} - Dedicated FASTag ETC`,
-            'SUCCESS',
-            crossingTime,
-            balBefore,
-            currentWalletBal
-          );
-        });
-      }
-
-      createdRoutes.push({
-        id: routeId,
-        row: tripItem.row,
-        trip_date: tripItem.sD,
-        end_trip_date: tripItem.eD,
-        start_trip_time: tripItem.sT,
-        end_trip_time: tripItem.eT,
-        stoppages_count: tripItem.stoppages_count,
-        total_distance_km: effectiveDistKm,
-        estimated_travel_time_min: durationMin,
-        duration_text: tripItem.duration_text || (durationMin ? `${Math.floor(durationMin / 60)} hour ${durationMin % 60} min` : '-'),
-        is_active: 0,
-        operational_status: 'completed'
-      });
-    });
-
-    // Update vehicle coordinates, status, and times from the latest trip
-    // Set status to 'stop' so the route line and all stoppages are rendered on the map!
-    const latestTrip = acceptedTrips[acceptedTrips.length - 1];
-    db.prepare(`
-      UPDATE vehicles SET 
-        current_lat = ?, 
-        current_lng = ?, 
-        status = 'stop',
-        current_speed = 0,
-        start_trip_time = ?,
-        end_trip_time = ?,
-        stoppages_count = ?,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?
-    `).run(
-      start_lat,
-      start_lng,
-      latestTrip.sT,
-      latestTrip.eT,
-      latestTrip.stoppages_count,
-      vehicle_id
-    );
+    }
 
     // Save Corridor
     try {
@@ -2826,21 +2862,21 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
   try {
     batchTx();
 
-    // Async sync created routes and vehicle to Supabase
+    // Async sync created routes and vehicles to Supabase
     (async () => {
       try {
-        const updatedVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
-        if (updatedVehicle) {
-          // Sync vehicle FIRST so cloud foreign keys exist
-          await supabaseService.syncVehicle(updatedVehicle);
+        for (const [vId] of vehicleTripsMap.entries()) {
+          const updatedVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
+          if (updatedVehicle) {
+            await supabaseService.syncVehicle(updatedVehicle);
+            try {
+              await supabaseService.query(
+                'DELETE FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
+                [vId, updatedVehicle.registration_no]
+              );
+            } catch (e) { }
+          }
         }
-
-        try {
-          await supabaseService.query(
-            'DELETE FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))', 
-            [vehicle_id, vehicleRegNo]
-          );
-        } catch (e) { }
 
         for (const cr of createdRoutes) {
           const fullRoute = db.prepare('SELECT * FROM routes WHERE id = ?').get(cr.id);
@@ -2851,17 +2887,20 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
       }
     })();
 
+    const vehiclesList = Array.from(vehicleMap.keys());
     res.json({
       success: true,
       totalRows: trips.length,
       createdCount: createdRoutes.length,
-      restrictedCount: restrictedTrips.length,
+      restrictedCount: 0,
+      vehiclesCount: vehiclesList.length,
+      vehicles: vehiclesList,
       createdTrips: createdRoutes,
-      restrictedTrips,
-      message: `${createdRoutes.length} Trips successfully created.${restrictedTrips.length > 0 ? ` (${restrictedTrips.length} repeated trips skipped)` : ''}`
+      restrictedTrips: [],
+      message: `${createdRoutes.length} Trips successfully created across ${vehiclesList.length} vehicle(s) (${vehiclesList.join(', ')})!`
     });
   } catch (err) {
-    console.error('[Batch Import Error]', err);
+    console.error('Batch Import Trips Error:', err);
     res.status(500).json({ error: 'Failed to batch import trips: ' + err.message });
   }
 });

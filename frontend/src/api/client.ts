@@ -209,6 +209,8 @@ export const api = {
       totalRows: number;
       createdCount: number;
       restrictedCount: number;
+      vehiclesCount?: number;
+      vehicles?: string[];
       createdTrips: any[];
       restrictedTrips: any[];
       message: string;

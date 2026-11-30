@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { DashboardStats, Vehicle, AlternativeRoute } from '../types';
 import { InteractiveMap } from '../components/InteractiveMap';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { SearchableSelect } from '../components/SearchableSelect';
 import { getHeadingAlongRoute } from '../utils/routePolylineUtils';
 import {
   Truck,
@@ -380,26 +381,31 @@ export const Dashboard: React.FC<DashboardProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 self-start sm:self-auto">
-              <label htmlFor="live-user-select" className="text-xs font-bold text-slate-700 whitespace-nowrap">
+            <div className="flex items-center gap-2 self-start sm:self-auto w-full sm:w-80">
+              <label htmlFor="live-user-select" className="text-xs font-bold text-slate-700 whitespace-nowrap shrink-0">
                 Select Fleet User:
               </label>
-              <select
+              <SearchableSelect
                 id="live-user-select"
+                options={[
+                  { value: '', label: '-- Choose User (None by Default) --' },
+                  ...userList.map((u: any) => ({
+                    value: u.id,
+                    label: u.name,
+                    subLabel: u.company_name || u.phone || u.email,
+                    badge: u.role === 'admin' ? 'Admin' : 'User'
+                  }))
+                ]}
                 value={selectedUserId || ''}
-                onChange={(e) => {
-                  const val = e.target.value ? Number(e.target.value) : null;
-                  handleUserChange(val);
+                onChange={(val) => {
+                  const numVal = val ? Number(val) : null;
+                  handleUserChange(numVal);
                 }}
-                className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-800 shadow-2xs hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-[#E60012] cursor-pointer"
-              >
-                <option value="">-- Choose User (None by Default) --</option>
-                {userList.map((u: any) => (
-                  <option key={u.id} value={u.id}>
-                    👤 {u.name} {u.phone ? `(${u.phone})` : u.company_name ? `(${u.company_name})` : ''}
-                  </option>
-                ))}
-              </select>
+                placeholder="-- Choose User --"
+                searchPlaceholder="Search user name or company..."
+                className="w-full"
+                buttonClassName="py-1 px-3 bg-white border-slate-300 font-bold"
+              />
             </div>
           </div>
         )}
@@ -745,23 +751,25 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
                   {vehicles.length > 1 && (
-                    <select
+                    <SearchableSelect
+                      options={vehicles.map((v) => ({
+                        value: v.id,
+                        label: v.registration_no,
+                        subLabel: v.name_model,
+                        badge: v.vehicle_type
+                      }))}
                       value={userVehicleTrips[0]?.vehicle_id || vehicles[0].id}
-                      onChange={(e) => {
-                        const targetId = Number(e.target.value);
+                      onChange={(val) => {
+                        const targetId = Number(val);
                         api.getVehicleTrips(targetId)
                           .then(trips => setUserVehicleTrips(trips || []))
                           .catch(() => {});
                       }}
-                      className="px-2.5 py-1 text-xs font-mono font-bold bg-white border border-slate-300 rounded-xl text-slate-800 shadow-2xs hover:border-slate-400 focus:outline-none focus:ring-1 focus:ring-slate-400 cursor-pointer"
-                      title="Select Vehicle for Trip History"
-                    >
-                      {vehicles.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          🚚 {v.registration_no}
-                        </option>
-                      ))}
-                    </select>
+                      placeholder="Select vehicle..."
+                      searchPlaceholder="Search vehicle..."
+                      className="w-48 sm:w-60"
+                      buttonClassName="py-1 px-2.5 text-xs font-mono font-bold"
+                    />
                   )}
                   <button
                     type="button"

@@ -6,6 +6,7 @@ import { api } from '../api/client';
 import { Vehicle, User } from '../types';
 import { Pagination } from '../components/Pagination';
 import { DMYDateInput } from '../components/DMYDateInput';
+import { SearchableSelect } from '../components/SearchableSelect';
 import {
   enhanceRouteWithRoadGeometry,
   calculateCumulativeDistanceKm
@@ -1261,16 +1262,22 @@ export const Vehicles: React.FC<VehiclesProps> = ({ onViewVehicle, onPlanRouteFo
 
           <div className="flex flex-wrap items-center gap-2">
             {isAdmin && (
-              <select
+              <SearchableSelect
+                options={[
+                  { value: 'all', label: 'All Fleet Users' },
+                  ...users.map(u => ({
+                    value: String(u.id),
+                    label: u.name,
+                    subLabel: u.company_name || u.phone
+                  }))
+                ]}
                 value={userFilter}
-                onChange={(e) => setUserFilter(e.target.value)}
-                className="px-3 py-1.5 rounded-xl border border-slate-200 text-xs text-slate-700 bg-white focus:outline-none focus:border-slate-400"
-              >
-                <option value="all">All Users</option>
-                {users.map(u => (
-                  <option key={u.id} value={u.id}>{u.name}</option>
-                ))}
-              </select>
+                onChange={(val) => setUserFilter(String(val))}
+                placeholder="All Users"
+                searchPlaceholder="Search user..."
+                className="w-44 sm:w-52"
+                buttonClassName="py-1.5 px-3 text-xs"
+              />
             )}
 
             <select
@@ -1627,20 +1634,24 @@ export const Vehicles: React.FC<VehiclesProps> = ({ onViewVehicle, onPlanRouteFo
 
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
-                  Assign to User
+                  Assign to User (Searchable)
                 </label>
-                <select
+                <SearchableSelect
+                  options={[
+                    { value: '', label: '-- No User Assigned (Unallocated) --' },
+                    ...users.map((u) => ({
+                      value: String(u.id),
+                      label: u.name,
+                      subLabel: `${u.company_name ? u.company_name + ' • ' : ''}${u.phone || u.email}`
+                    }))
+                  ]}
                   value={formData.assigned_user_id}
-                  onChange={(e) => setFormData({ ...formData, assigned_user_id: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] text-slate-800 bg-white font-medium focus:outline-none focus:border-[#0F172A]"
-                >
-                  <option value="">-- No User Assigned (Unallocated) --</option>
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.name} ({u.email})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setFormData({ ...formData, assigned_user_id: String(val) })}
+                  placeholder="-- No User Assigned (Unallocated) --"
+                  searchPlaceholder="Search user name, company, or phone..."
+                  className="w-full"
+                  buttonClassName="py-2 px-3 text-sm font-medium border-[#E2E8F0]"
+                />
               </div>
 
               {/* Only Chassis Number (VIN removed) & IMEI Number */}

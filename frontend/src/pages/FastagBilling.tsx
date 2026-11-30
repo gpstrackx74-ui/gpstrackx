@@ -13,6 +13,7 @@ import {
   parseDescriptionLines
 } from '../utils/generateFastagStatementPdf';
 import { Pagination } from '../components/Pagination';
+import { SearchableSelect } from '../components/SearchableSelect';
 import {
   Receipt,
   Truck,
@@ -409,20 +410,26 @@ export const FastagBilling: React.FC = () => {
         {/* ============================================================== */}
         <div className="p-4 sm:p-5 bg-slate-50/50 border-b border-slate-100">
           <div className="flex items-center justify-start gap-2 max-w-lg">
-            {/* Vehicle Selector Dropdown (Left Aligned) */}
+            {/* Vehicle Selector Dropdown (Searchable) */}
             <div className="relative flex-1">
-              <select
+              <SearchableSelect
+                options={[
+                  { value: '', label: `-- Choose Commercial Truck (${vehicles.length}) --` },
+                  ...vehicles.map((v) => ({
+                    value: String(v.id),
+                    label: v.registration_no,
+                    subLabel: `${v.name_model}${v.owner_name ? ` • Owner: ${v.owner_name}` : ''}`,
+                    badge: v.vehicle_type
+                  }))
+                ]}
                 value={selectedVehicleId}
-                onChange={(e) => setSelectedVehicleId(e.target.value)}
-                className="w-full bg-white px-3.5 py-2.5 rounded-xl border border-slate-300 font-bold text-xs text-slate-900 focus:outline-none focus:border-red-600 shadow-2xs cursor-pointer"
-              >
-                <option value="">-- Choose Commercial Truck ({vehicles.length}) --</option>
-                {vehicles.map((v) => (
-                  <option key={v.id} value={String(v.id)}>
-                    {v.registration_no} • {v.name_model} {v.owner_name ? `(Owner: ${v.owner_name})` : ''}
-                  </option>
-                ))}
-              </select>
+                onChange={(val) => setSelectedVehicleId(String(val))}
+                placeholder={`-- Choose Commercial Truck (${vehicles.length}) --`}
+                searchPlaceholder="Search truck number, model, owner..."
+                icon={<Truck className="w-4 h-4 text-slate-500" />}
+                className="w-full"
+                buttonClassName="py-2.5 px-3.5 font-bold text-xs border-slate-300"
+              />
             </div>
 
             {selectedVehicleId && (
@@ -1098,24 +1105,27 @@ export const FastagBilling: React.FC = () => {
                 </div>
               )}
 
-              {/* Vehicle Picker */}
+              {/* Vehicle Picker (Searchable) */}
               <div className="space-y-1">
                 <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Select Fleet Commercial Truck *
+                  Select Fleet Commercial Truck * (Searchable)
                 </label>
-                <select
+                <SearchableSelect
+                  options={[
+                    { value: '', label: '-- Choose Commercial Vehicle --' },
+                    ...vehicles.map(v => ({
+                      value: String(v.id),
+                      label: v.registration_no,
+                      subLabel: `${v.name_model} (${v.vehicle_type})`
+                    }))
+                  ]}
                   value={formVehicleId}
-                  onChange={(e) => setFormVehicleId(e.target.value)}
-                  className="w-full bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200 font-bold text-slate-900 focus:outline-none focus:border-slate-800"
-                  required
-                >
-                  <option value="">-- Choose Commercial Vehicle --</option>
-                  {vehicles.map(v => (
-                    <option key={v.id} value={v.id}>
-                      {v.registration_no} • {v.name_model} ({v.vehicle_type})
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setFormVehicleId(String(val))}
+                  placeholder="-- Choose Commercial Vehicle --"
+                  searchPlaceholder="Search vehicle..."
+                  className="w-full"
+                  buttonClassName="py-2.5 px-3 bg-slate-50 border-slate-200 font-bold"
+                />
               </div>
 
               {/* Toll Plaza Name */}

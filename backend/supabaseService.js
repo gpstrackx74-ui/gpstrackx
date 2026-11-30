@@ -133,15 +133,16 @@ const supabaseService = {
 
       const res = await pool.query(`
         INSERT INTO vehicles (
-          registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
+          id, registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
           fuel_type, assigned_user_id, status, current_speed, max_speed_limit, current_lat, current_lng,
           odometer_km, axle_type, owner_name, total_toll_fee
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-        ON CONFLICT (registration_no) DO UPDATE SET
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+        ON CONFLICT (id) DO UPDATE SET
+          registration_no = EXCLUDED.registration_no,
           name_model = EXCLUDED.name_model,
           vehicle_type = EXCLUDED.vehicle_type,
           device_id = COALESCE(EXCLUDED.device_id, vehicles.device_id),
-          imei_number = COALESCE(EXCLUDED.imei_number, vehicles.imei_number),
+          imei_number = EXCLUDED.imei_number,
           chassis_number = COALESCE(EXCLUDED.chassis_number, vehicles.chassis_number),
           fuel_type = COALESCE(EXCLUDED.fuel_type, vehicles.fuel_type),
           assigned_user_id = COALESCE(EXCLUDED.assigned_user_id, vehicles.assigned_user_id),
@@ -157,6 +158,7 @@ const supabaseService = {
           updated_at = CURRENT_TIMESTAMP
         RETURNING id
       `, [
+        v.id,
         v.registration_no,
         v.name_model,
         v.vehicle_type || 'Commercial Truck (HCV / 3-Axle Truck)',
@@ -652,11 +654,12 @@ const supabaseService = {
       if (vehRes.rows.length > 0) {
         const upsertVeh = localDb.prepare(`
           INSERT INTO vehicles (
-            registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
+            id, registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
             fuel_type, assigned_user_id, status, current_speed, max_speed_limit, current_lat, current_lng,
             odometer_km, axle_type, owner_name, total_toll_fee
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (registration_no) DO UPDATE SET
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (id) DO UPDATE SET
+            registration_no = excluded.registration_no,
             name_model = excluded.name_model,
             vehicle_type = excluded.vehicle_type,
             device_id = COALESCE(excluded.device_id, vehicles.device_id),
@@ -683,7 +686,7 @@ const supabaseService = {
               if (matchedUser) localUserId = matchedUser.id;
             }
             upsertVeh.run(
-              v.registration_no, v.name_model, v.vehicle_type, v.device_id || null, v.imei_number || null,
+              v.id, v.registration_no, v.name_model, v.vehicle_type, v.device_id || null, v.imei_number || null,
               v.chassis_number || null, v.fuel_type || 'Diesel', localUserId,
               v.status || 'stop', v.current_speed || 0, v.max_speed_limit || 80,
               v.current_lat || 23.0125, v.current_lng || 79.0841, v.odometer_km || 0,
@@ -907,8 +910,8 @@ const supabaseService = {
       localDb.pragma('wal_checkpoint(FULL)');
 
       // 7. Check if any local SQLite vehicles were created offline and push ONLY those missing
-      const supabaseRegs = new Set((vehRes.rows || []).map(v => v.registration_no));
-      const unsyncedVehs = localDb.prepare('SELECT * FROM vehicles').all().filter(v => !supabaseRegs.has(v.registration_no));
+      const supabaseVehIds = new Set((vehRes.rows || []).map(v => v.id));
+      const unsyncedVehs = localDb.prepare('SELECT * FROM vehicles').all().filter(v => !supabaseVehIds.has(v.id));
       if (unsyncedVehs.length > 0) {
         console.log(`>>> [Supabase Sync] Pushing ${unsyncedVehs.length} unsynced vehicles to Cloud Supabase...`);
         for (const uv of unsyncedVehs) {

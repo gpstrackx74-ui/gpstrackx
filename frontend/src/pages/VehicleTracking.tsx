@@ -5,6 +5,7 @@ import { Vehicle, RouteDetail, Stoppage, TollGate } from '../types';
 import { InteractiveMap } from '../components/InteractiveMap';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { DMYDateInput, formatToDMY, normalizeToYMD } from '../components/DMYDateInput';
+import { SearchableSelect } from '../components/SearchableSelect';
 import { getHeadingAlongRoute } from '../utils/routePolylineUtils';
 import {
   Navigation,
@@ -772,20 +773,23 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
                   {vehicle.registration_no}
                 </h2>
 
-                {/* Multi-vehicle quick switcher */}
+                {/* Multi-vehicle quick switcher (Searchable) */}
                 {vehicleList.length > 1 && onSwitchVehicle && (
-                  <select
+                  <SearchableSelect
+                    options={vehicleList.map((v) => ({
+                      value: v.id,
+                      label: v.registration_no,
+                      subLabel: v.name_model,
+                      badge: v.vehicle_type
+                    }))}
                     value={vehicle.id}
-                    onChange={(e) => onSwitchVehicle(Number(e.target.value))}
-                    className="text-xs font-mono font-bold bg-white border border-slate-300 rounded-xl px-2.5 py-1 text-slate-800 shadow-2xs hover:border-slate-400 focus:outline-none focus:ring-1 focus:ring-slate-400 cursor-pointer"
-                    title="Switch between your assigned vehicles"
-                  >
-                    {vehicleList.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        🚚 {v.registration_no} {v.name_model ? `(${v.name_model})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => onSwitchVehicle(Number(val))}
+                    placeholder="Switch vehicle..."
+                    searchPlaceholder="Search vehicle number or model..."
+                    icon={<Truck className="w-3.5 h-3.5 text-slate-500" />}
+                    className="w-48 sm:w-64"
+                    buttonClassName="py-1 px-2.5 text-xs font-mono font-bold"
+                  />
                 )}
                 <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${isMoving
                   ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
