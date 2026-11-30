@@ -172,11 +172,19 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
       setVehicle(data.vehicle);
       const fetchedTrips = trips || [];
       const combinedTrips = [...fetchedTrips];
-      if (data.activeRoute && !combinedTrips.some(t => t.id === data.activeRoute.id)) {
+      if (data.activeRoute && !combinedTrips.some(t => String(t.id) === String(data.activeRoute.id))) {
         combinedTrips.unshift(data.activeRoute);
       }
-      setAllTrips(combinedTrips);
-      const tripsList = combinedTrips;
+      const seenTripIds = new Set<string>();
+      const uniqueTrips = combinedTrips.filter(t => {
+        if (!t || !t.id) return false;
+        const key = String(t.id);
+        if (seenTripIds.has(key)) return false;
+        seenTripIds.add(key);
+        return true;
+      });
+      setAllTrips(uniqueTrips);
+      const tripsList = uniqueTrips;
 
       // If a specific historical trip was passed from Trip History, display it with full route details
       if (historicalTrip) {

@@ -747,13 +747,20 @@ const supabaseService = {
             }
 
             let localVehId = null;
-            if (regNo) {
-              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(regNo);
-              if (locV) localVehId = locV.id;
-            }
-            if (!localVehId && r.vehicle_id) {
+            if (r.vehicle_id) {
               const checkId = localDb.prepare('SELECT id FROM vehicles WHERE id = ?').get(r.vehicle_id);
               if (checkId) localVehId = checkId.id;
+            }
+            if (!localVehId && regNo) {
+              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(regNo);
+              if (locV) {
+                const existingCount = localDb.prepare('SELECT COUNT(*) as cnt FROM routes WHERE vehicle_id = ?').get(locV.id);
+                if (existingCount && existingCount.cnt > 0) {
+                  // Vehicle already has its own fresh routes in SQLite. Do NOT inject stale cloud routes!
+                  continue;
+                }
+                localVehId = locV.id;
+              }
             }
 
             upsertRoute.run(
@@ -769,12 +776,13 @@ const supabaseService = {
         });
         syncRoutesTx(routeRes.rows);
 
-        // Reconcile and heal routes linkage in local database
+        // Reconcile and heal routes linkage in local database ONLY if vehicle has 0 routes
         try {
           localDb.prepare(`
             UPDATE routes SET vehicle_id = (
               SELECT v.id FROM vehicles v 
               WHERE LOWER(TRIM(v.registration_no)) = LOWER(TRIM(routes.vehicle_registration_no))
+                AND (SELECT COUNT(*) FROM routes r2 WHERE r2.vehicle_id = v.id) = 0
               LIMIT 1
             )
             WHERE vehicle_registration_no IS NOT NULL 

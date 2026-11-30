@@ -830,18 +830,54 @@ app.get('/api/vehicles/:id/trips', authenticateToken, (req, res) => {
   }
 
   try {
-    const trips = db.prepare(`
+    let trips = db.prepare(`
       SELECT r.*,
         (SELECT COUNT(*) FROM stoppages WHERE route_id = r.id) as sql_stoppages_count,
         (SELECT COALESCE(SUM(charges), 0) FROM manual_toll_gates WHERE route_id = r.id) as sql_tolls_amount,
         v.stoppages_count as veh_stoppages_count,
         v.total_toll_fee as veh_total_toll_fee
       FROM routes r
-      LEFT JOIN vehicles v ON (r.vehicle_id = v.id OR (r.vehicle_registration_no IS NOT NULL AND v.registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
+      LEFT JOIN vehicles v ON r.vehicle_id = v.id
       WHERE r.vehicle_id = ?
-         OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = (SELECT LOWER(TRIM(registration_no)) FROM vehicles WHERE id = ?) AND (r.vehicle_id IS NULL OR r.vehicle_id NOT IN (SELECT id FROM vehicles)))
       ORDER BY r.id DESC
-    `).all(vehicleId, vehicleId);
+    `).all(vehicleId);
+
+    // Fallback healing only if vehicle currently has 0 routes: check for unlinked orphaned routes
+    if (trips.length === 0) {
+      const vInfo = db.prepare('SELECT registration_no FROM vehicles WHERE id = ?').get(vehicleId);
+      if (vInfo && vInfo.registration_no) {
+        const orphaned = db.prepare(`
+          SELECT r.*,
+            (SELECT COUNT(*) FROM stoppages WHERE route_id = r.id) as sql_stoppages_count,
+            (SELECT COALESCE(SUM(charges), 0) FROM manual_toll_gates WHERE route_id = r.id) as sql_tolls_amount,
+            0 as veh_stoppages_count,
+            0 as veh_total_toll_fee
+          FROM routes r
+          WHERE (r.vehicle_id IS NULL OR r.vehicle_id NOT IN (SELECT id FROM vehicles))
+            AND r.vehicle_registration_no IS NOT NULL
+            AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(?))
+          ORDER BY r.id DESC
+        `).all(vInfo.registration_no);
+
+        if (orphaned.length > 0) {
+          const linkStmt = db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?');
+          orphaned.forEach(o => {
+            try { linkStmt.run(vehicleId, o.id); } catch (_) {}
+          });
+          trips = db.prepare(`
+            SELECT r.*,
+              (SELECT COUNT(*) FROM stoppages WHERE route_id = r.id) as sql_stoppages_count,
+              (SELECT COALESCE(SUM(charges), 0) FROM manual_toll_gates WHERE route_id = r.id) as sql_tolls_amount,
+              v.stoppages_count as veh_stoppages_count,
+              v.total_toll_fee as veh_total_toll_fee
+            FROM routes r
+            LEFT JOIN vehicles v ON r.vehicle_id = v.id
+            WHERE r.vehicle_id = ?
+            ORDER BY r.id DESC
+          `).all(vehicleId);
+        }
+      }
+    }
 
     const formattedTrips = trips.map(t => {
       let waypoints = [];
@@ -2585,17 +2621,28 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     `);
 
     for (const [vId, vTrips] of vehicleTripsMap.entries()) {
-      // Clear previous routes/stoppages/tolls for this vehicle
-      db.prepare('DELETE FROM stoppages WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = ?)').run(vId);
-      db.prepare('DELETE FROM manual_toll_gates WHERE route_id IN (SELECT id FROM routes WHERE vehicle_id = ?)').run(vId);
+      const currentVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
+      const vehicleRegNo = (currentVehicle?.registration_no || `TRUCK-${vId}`).trim().toUpperCase();
+
+      // Clear previous routes/stoppages/tolls for this vehicle in SQLite
+      // Also clean any unlinked orphaned routes matching this vehicle's registration
+      db.prepare(`
+        DELETE FROM stoppages WHERE route_id IN (
+          SELECT id FROM routes WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)) AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles)))
+        )
+      `).run(vId, vehicleRegNo);
+      db.prepare(`
+        DELETE FROM manual_toll_gates WHERE route_id IN (
+          SELECT id FROM routes WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)) AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles)))
+        )
+      `).run(vId, vehicleRegNo);
       db.prepare('DELETE FROM fastag_transactions WHERE vehicle_id = ?').run(vId);
-      db.prepare('DELETE FROM routes WHERE vehicle_id = ?').run(vId);
+      db.prepare(`
+        DELETE FROM routes WHERE vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?)) AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles)))
+      `).run(vId, vehicleRegNo);
 
       // Sort trips chronologically
       vTrips.sort((a, b) => a.interval.startMs - b.interval.startMs);
-
-      const currentVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
-      const vehicleRegNo = currentVehicle?.registration_no || `TRUCK-${vId}`;
 
       vTrips.forEach((tripItem, index) => {
         // The latest trip in the list is marked active (is_active = 1) so live map renders it immediately!
@@ -2870,11 +2917,29 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           if (updatedVehicle) {
             await supabaseService.syncVehicle(updatedVehicle);
             try {
+              // Delete child rows first in Supabase to avoid foreign key constraint errors
+              await supabaseService.query(`
+                DELETE FROM stoppages WHERE route_id IN (
+                  SELECT id FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))
+                )
+              `, [vId, updatedVehicle.registration_no]);
+              await supabaseService.query(`
+                DELETE FROM manual_toll_gates WHERE route_id IN (
+                  SELECT id FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))
+                )
+              `, [vId, updatedVehicle.registration_no]);
+              await supabaseService.query(`
+                DELETE FROM vehicle_allocations WHERE route_id IN (
+                  SELECT id FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))
+                )
+              `, [vId, updatedVehicle.registration_no]);
               await supabaseService.query(
                 'DELETE FROM routes WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
                 [vId, updatedVehicle.registration_no]
               );
-            } catch (e) { }
+            } catch (e) {
+              console.error('[Supabase Delete Old Routes Error]:', e.message);
+            }
           }
         }
 

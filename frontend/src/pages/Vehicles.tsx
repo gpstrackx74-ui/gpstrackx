@@ -791,10 +791,18 @@ export const Vehicles: React.FC<VehiclesProps> = ({ onViewVehicle, onPlanRouteFo
         api.getVehicle(v.id).catch(() => null)
       ]);
       const list = [...(trips || [])];
-      if (vehData?.activeRoute && !list.some((t: any) => t.id === vehData.activeRoute.id)) {
+      if (vehData?.activeRoute && !list.some((t: any) => String(t.id) === String(vehData.activeRoute.id))) {
         list.unshift(vehData.activeRoute);
       }
-      setVehicleHistoryTrips(list);
+      const seenTripIds = new Set<string>();
+      const uniqueList = list.filter((t: any) => {
+        if (!t || !t.id) return false;
+        const key = String(t.id);
+        if (seenTripIds.has(key)) return false;
+        seenTripIds.add(key);
+        return true;
+      });
+      setVehicleHistoryTrips(uniqueList);
     } catch (e) {
       setVehicleHistoryTrips([]);
     } finally {
