@@ -218,13 +218,16 @@ app.post('/api/auth/send-otp', async (req, res) => {
   if (cleanDigits.length >= 10) {
     targetPhone = cleanDigits.slice(-10);
     try {
-      const allUsers = db.prepare('SELECT * FROM users').all();
+      const allUsers = db.prepare("SELECT * FROM users WHERE role != 'admin'").all();
       targetUser = allUsers.find(u => u.phone && cleanPhoneNumber(u.phone) === targetPhone);
     } catch (_) { }
   } else if (input.includes('@')) {
     // Input is an email address: look up registered user phone
     try {
       targetUser = db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)').get(input);
+      if (targetUser && targetUser.role === 'admin') {
+        return res.status(403).json({ error: 'Admin login requires Email and Password. Mobile OTP is for fleet users only.' });
+      }
       if (targetUser && targetUser.phone) {
         targetPhone = cleanPhoneNumber(targetUser.phone);
       }
@@ -233,10 +236,18 @@ app.post('/api/auth/send-otp', async (req, res) => {
     // Input is a username: look up registered user phone
     try {
       targetUser = db.prepare('SELECT * FROM users WHERE LOWER(name) = LOWER(?)').get(input);
+      if (targetUser && targetUser.role === 'admin') {
+        return res.status(403).json({ error: 'Admin login requires Email and Password. Mobile OTP is for fleet users only.' });
+      }
       if (targetUser && targetUser.phone) {
         targetPhone = cleanPhoneNumber(targetUser.phone);
       }
     } catch (_) { }
+  }
+
+  // Double check targetUser is not admin
+  if (targetUser && targetUser.role === 'admin') {
+    return res.status(403).json({ error: 'Admin login requires Email and Password. Mobile OTP is for fleet users only.' });
   }
 
   const cleanTargetPhone = cleanPhoneNumber(targetPhone);
@@ -289,6 +300,9 @@ app.post('/api/auth/login-otp', (req, res) => {
     targetPhone = cleanDigits.slice(-10);
   } else if (input.includes('@')) {
     user = db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)').get(input);
+    if (user && user.role === 'admin') {
+      return res.status(403).json({ error: 'Admin login requires Email and Password. Mobile OTP is for fleet users only.' });
+    }
     if (user && user.phone) {
       targetPhone = cleanPhoneNumber(user.phone);
     }
@@ -300,23 +314,28 @@ app.post('/api/auth/login-otp', (req, res) => {
     return res.status(400).json({ error: verify.error });
   }
 
-  // 2. Find user by phone
+  // Strict Security Rule: Admin accounts can NEVER log in via OTP
+  if (user && user.role === 'admin') {
+    return res.status(403).json({ error: 'Admin login requires Email and Password. Mobile OTP is for fleet users only.' });
+  }
+
+  // 2. Find regular fleet user by phone (strictly exclude admin role)
   if (!user) {
-    const allUsers = db.prepare('SELECT * FROM users').all();
-    const phoneCandidates = allUsers.filter(u => {
+    const regularUsers = db.prepare("SELECT * FROM users WHERE role != 'admin'").all();
+    const phoneCandidates = regularUsers.filter(u => {
       if (!u.phone) return false;
       const uClean = cleanPhoneNumber(u.phone);
-      return uClean === clean || uClean.endsWith(clean) || clean.endsWith(uClean);
+      return uClean === clean && uClean.length === 10;
     });
     if (phoneCandidates.length > 0) {
       const active = phoneCandidates.filter(u => u.status === 'active');
       const pool = active.length > 0 ? active : phoneCandidates;
-      pool.sort((a, b) => (a.role === 'admin' ? -1 : (b.role === 'admin' ? 1 : b.id - a.id)));
+      pool.sort((a, b) => b.id - a.id);
       user = pool[0];
     }
   }
 
-  // If no user exists with this mobile number, auto-create a user so they can login seamlessly!
+  // If no regular user exists with this mobile number, auto-create a user so they can login seamlessly as regular user!
   if (!user) {
     console.log(`>>> [Login OTP] Auto-registering new fleet user for phone: ${clean}`);
     const hash = bcrypt.hashSync(`user_${clean}`, 10);
@@ -329,6 +348,11 @@ app.post('/api/auth/login-otp', (req, res) => {
     try {
       supabaseService.syncUser(user);
     } catch (_) { }
+  }
+
+  // Strict final protection: OTP login is ONLY ever for regular users
+  if (user.role === 'admin') {
+    return res.status(403).json({ error: 'Admin login requires Email and Password. Mobile OTP is for fleet users only.' });
   }
 
   if (user.status !== 'active') {

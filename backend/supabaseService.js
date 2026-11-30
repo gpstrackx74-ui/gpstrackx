@@ -737,18 +737,29 @@ const supabaseService = {
         const syncRoutesTx = localDb.transaction((routes) => {
           for (const r of routes) {
             // Reconnect local vehicle ID by registration number if available
-            let localVehId = r.vehicle_id || null;
-            if (r.vehicle_registration_no) {
-              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(r.vehicle_registration_no);
+            let regNo = r.vehicle_registration_no ? r.vehicle_registration_no.trim() : null;
+            if (!regNo && r.route_name) {
+              const match = r.route_name.match(/^([A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4})/i);
+              if (match) regNo = match[1];
+            }
+
+            let localVehId = null;
+            if (regNo) {
+              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(regNo);
               if (locV) localVehId = locV.id;
             }
+            if (!localVehId && r.vehicle_id) {
+              const checkId = localDb.prepare('SELECT id FROM vehicles WHERE id = ?').get(r.vehicle_id);
+              if (checkId) localVehId = checkId.id;
+            }
+
             upsertRoute.run(
               r.id, localVehId, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
               r.end_location_name, r.end_address || '', r.end_lat, r.end_lng, r.total_distance_km, r.estimated_travel_time_min,
               r.overview_polyline || '', r.route_color || '#E60012', r.waypoints_json || '[]', r.toll_gates_json || '[]',
               r.alternative_routes_json || '[]', r.trip_date || null, r.end_trip_date || r.trip_date || null, r.start_trip_time || null, r.end_trip_time || null,
               r.is_active !== undefined ? r.is_active : 1,
-              Number(r.total_toll_fee) || 0, Number(r.stoppages_count) || 0, Number(r.toll_gates_count) || 0, r.vehicle_registration_no || null,
+              Number(r.total_toll_fee) || 0, Number(r.stoppages_count) || 0, Number(r.toll_gates_count) || 0, regNo || null,
               r.operational_status || 'stop'
             );
           }
@@ -771,7 +782,9 @@ const supabaseService = {
             UPDATE routes SET vehicle_registration_no = (
               SELECT v.registration_no FROM vehicles v WHERE v.id = routes.vehicle_id
             )
-            WHERE (vehicle_registration_no IS NULL OR vehicle_registration_no = '') AND vehicle_id IS NOT NULL
+            WHERE (vehicle_registration_no IS NULL OR vehicle_registration_no = '') 
+              AND vehicle_id IS NOT NULL 
+              AND vehicle_id IN (SELECT id FROM vehicles)
           `).run();
         } catch (_) { }
       }

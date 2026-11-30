@@ -606,22 +606,31 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
       geocoderRef.current = new google.maps.Geocoder();
     } catch (e) {}
 
-    const map = new google.maps.Map(containerRef.current, {
-      center,
-      zoom,
-      mapTypeId: google.maps.MapTypeId.ROADMAP,
-      disableDefaultUI: true, // We provide clean custom UI controls
-      gestureHandling: 'greedy', // Fluid mouse scroll wheel & touch pinch zoom without requiring Ctrl
-      scrollwheel: true, // Enable mouse wheel zooming immediately
-      zoomControl: false,
-      streetViewControl: false,
-      fullscreenControl: false,
-      mapTypeControl: false,
-      styles: [
-        { featureType: 'poi.business', stylers: [{ visibility: 'off' }] },
-        { featureType: 'transit', stylers: [{ visibility: 'simplified' }] }
-      ]
-    });
+    let map: any = null;
+    try {
+      map = new google.maps.Map(containerRef.current, {
+        center,
+        zoom,
+        mapTypeId: google.maps.MapTypeId.ROADMAP,
+        disableDefaultUI: true, // We provide clean custom UI controls
+        gestureHandling: 'greedy', // Fluid mouse scroll wheel & touch pinch zoom without requiring Ctrl
+        scrollwheel: true, // Enable mouse wheel zooming immediately
+        zoomControl: false,
+        streetViewControl: false,
+        fullscreenControl: false,
+        mapTypeControl: false,
+        styles: [
+          { featureType: 'poi.business', stylers: [{ visibility: 'off' }] },
+          { featureType: 'transit', stylers: [{ visibility: 'simplified' }] }
+        ]
+      });
+    } catch (err) {
+      console.warn('Google Maps initialization failed, triggering fallback:', err);
+      if (typeof (window as any).gm_authFailure === 'function') {
+        (window as any).gm_authFailure();
+      }
+      return;
+    }
 
     // Initialize OverlayView for screen-pixel to GPS conversion on drop
     try {

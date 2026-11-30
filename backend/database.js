@@ -366,6 +366,11 @@ function initializeDatabase() {
     `);
   } catch (e) {}
 
+  // Strict Security Rule: Ensure Admin accounts never have mobile numbers so they can NEVER be accessed via OTP
+  try {
+    db.exec("UPDATE users SET phone = NULL WHERE role = 'admin'");
+  } catch (e) {}
+
   seedData();
   seedVehicleAllocations();
   seedFastagTransactions();
@@ -404,7 +409,7 @@ function seedData() {
       INSERT INTO users (name, email, password, phone, role, status, avatar_color)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    insertUser.run('Super Admin', 'admin@gpstrackx.com', passwordHash, '+91 98765 43210', 'admin', 'active', '#EF4444');
+    insertUser.run('Super Admin', 'admin@gpstrackx.com', passwordHash, null, 'admin', 'active', '#EF4444');
   }
 
   // Ensure default Google Maps and system settings exist

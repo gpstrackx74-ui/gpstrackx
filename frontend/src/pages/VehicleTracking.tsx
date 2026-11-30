@@ -57,12 +57,13 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
   const [loading, setLoading] = useState(true);
   const [allTrips, setAllTrips] = useState<any[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>('');
+  const [isUserManualDateFilter, setIsUserManualDateFilter] = useState<boolean>(false);
 
   // Filter Period
   const [period, setPeriod] = useState<'today' | '7days' | '30days'>('today');
-  const [fromDate, setFromDate] = useState('2026-10-31');
+  const [fromDate, setFromDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [fromTime, setFromTime] = useState('12:00 AM');
-  const [toDate, setToDate] = useState('2026-10-31');
+  const [toDate, setToDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [toTime, setToTime] = useState('11:59 PM');
 
   // Vehicle Route Playback Simulation State (Unconditional top-level hooks)
@@ -141,9 +142,15 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
   // Load available vehicles for instant in-map vehicle switching
   useEffect(() => {
     api.getVehicles()
-      .then(vehs => setVehicleList(vehs || []))
+      .then(vehs => {
+        const list = vehs || [];
+        setVehicleList(list);
+        if ((!vehicleId || vehicleId <= 0) && list.length > 0) {
+          fetchVehicleDetails(list[0].id, true);
+        }
+      })
       .catch(() => { });
-  }, []);
+  }, [vehicleId]);
 
   const fetchVehicleDetails = async (targetId: number, isInitial = false) => {
     if (!targetId || targetId <= 0) {
@@ -193,11 +200,21 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
             if (Array.isArray(tg)) setManualTolls(tg);
           }
         } catch (_) { }
-      } else if (isInitial || !selectedDate) {
+      } else if (isInitial || !selectedDate || !isUserManualDateFilter) {
         if (data.activeRoute) {
           setActiveRoute(data.activeRoute);
           const rDate = normalizeToYMD(data.activeRoute.trip_date || (data.activeRoute.created_at ? data.activeRoute.created_at.split('T')[0] : ''));
-          if (rDate) {
+          if (rDate && !selectedDate) {
+            setSelectedDate(rDate);
+            setFromDate(rDate);
+            setToDate(rDate);
+          }
+        } else if (tripsList.length > 0) {
+          // If no activeRoute flag but recorded journeys exist, show the latest recorded trip!
+          const latestTrip = tripsList[0];
+          setActiveRoute(latestTrip);
+          const rDate = normalizeToYMD(latestTrip.trip_date || (latestTrip.created_at ? latestTrip.created_at.split('T')[0] : ''));
+          if (rDate && !selectedDate) {
             setSelectedDate(rDate);
             setFromDate(rDate);
             setToDate(rDate);
@@ -230,18 +247,11 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
               if (Array.isArray(tg)) setManualTolls(tg);
             }
           } catch (_) { }
-        } else if (data.activeRoute) {
-          // Fallback to active route if it exists and matches or if viewing current route
-          const activeYMD = normalizeToYMD(data.activeRoute.trip_date || (data.activeRoute.created_at ? data.activeRoute.created_at.split('T')[0] : ''));
-          if (!targetYMD || targetYMD === activeYMD) {
-            setActiveRoute(data.activeRoute);
-            setStoppages(data.stoppages || []);
-            setManualTolls(data.manualTolls || []);
-          } else {
-            setActiveRoute(null);
-            setStoppages([]);
-            setManualTolls([]);
-          }
+        } else if (data.activeRoute && !isUserManualDateFilter) {
+          // Fallback to active route if viewing current route
+          setActiveRoute(data.activeRoute);
+          setStoppages(data.stoppages || []);
+          setManualTolls(data.manualTolls || []);
         } else {
           setActiveRoute(null);
           setStoppages([]);
@@ -261,6 +271,7 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
   };
 
   const handleDateChange = (newDate: string, tripsList = allTrips) => {
+    setIsUserManualDateFilter(true);
     const ymd = normalizeToYMD(newDate);
     setSelectedDate(ymd);
     setFromDate(ymd);

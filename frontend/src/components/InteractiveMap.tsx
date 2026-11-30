@@ -47,13 +47,40 @@ interface InteractiveMapProps {
 
 export const InteractiveMap: React.FC<InteractiveMapProps> = (props) => {
   const [googleAvailable, setGoogleAvailable] = useState<boolean>(() => {
-    return typeof (window as any).google?.maps !== 'undefined';
+    return typeof (window as any).google?.maps !== 'undefined' && !(window as any).__googleMapsAuthFailed;
   });
 
+  // Global listener for Google Maps quota / billing / authentication failures
   useEffect(() => {
-    if (googleAvailable) return;
+    const handleAuthFailure = () => {
+      console.warn('[InteractiveMap] Google Maps authentication, quota or billing failed. Seamlessly switching to Leaflet high-speed engine.');
+      (window as any).__googleMapsAuthFailed = true;
+      setGoogleAvailable(false);
+    };
+
+    const prevFailure = (window as any).gm_authFailure;
+    (window as any).gm_authFailure = () => {
+      handleAuthFailure();
+      if (typeof prevFailure === 'function') prevFailure();
+    };
+
+    // Periodic detection of Google Maps "Oops! Something went wrong" error container in DOM
+    const checkDomForError = () => {
+      if ((window as any).__googleMapsAuthFailed) return;
+      const errorDiv = document.querySelector('.gm-err-container') || document.querySelector('.gm-err-message');
+      if (errorDiv || document.body.innerText.includes('Oops! Something went wrong.')) {
+        handleAuthFailure();
+      }
+    };
+
+    const interval = setInterval(checkDomForError, 1500);
+    return () => clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    if (googleAvailable || (window as any).__googleMapsAuthFailed) return;
     const interval = setInterval(() => {
-      if (typeof (window as any).google?.maps !== 'undefined') {
+      if (typeof (window as any).google?.maps !== 'undefined' && !(window as any).__googleMapsAuthFailed) {
         setGoogleAvailable(true);
         clearInterval(interval);
       }
