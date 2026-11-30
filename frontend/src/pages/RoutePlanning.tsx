@@ -2739,7 +2739,10 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
                 <div className="flex items-center gap-2 self-end sm:self-auto">
                   <button
                     type="button"
-                    onClick={() => onSavedRouteSuccess(parseInt(selectedVehicleId))}
+                    onClick={() => {
+                      const targetVid = (batchImportResult?.createdTrips && batchImportResult.createdTrips[0]?.vehicle_id) || (selectedVehicleId ? parseInt(selectedVehicleId) : undefined);
+                      if (targetVid) onSavedRouteSuccess(targetVid);
+                    }}
                     className="px-3 py-1.5 rounded-xl bg-[#E60012] hover:bg-[#CC0010] text-white text-xs font-bold transition shadow-xs cursor-pointer flex items-center gap-1.5"
                     title="Inspect Vehicle Live View & All Trips"
                   >

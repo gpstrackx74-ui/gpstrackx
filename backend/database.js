@@ -1,9 +1,11 @@
 const Database = require('better-sqlite3');
 const path = require('path');
+const fs = require('fs');
 const bcrypt = require('bcryptjs');
 
 const dbPath = path.join(__dirname, 'fleet.db');
 const db = new Database(dbPath);
+const routesBackupPath = path.join(__dirname, 'routes_backup.json');
 
 
   // 6. Saved Corridors / Excel Imported Routes Table
@@ -446,7 +448,106 @@ function seedFastagTransactions() {
   // Clean real-time flow: only genuine user transactions are recorded
 }
 
+function healAndLinkRoutes() {
+  try {
+    // 1. Populate missing vehicle_registration_no from vehicles table
+    db.exec(`
+      UPDATE routes SET vehicle_registration_no = (
+        SELECT v.registration_no FROM vehicles v WHERE v.id = routes.vehicle_id
+      )
+      WHERE (vehicle_registration_no IS NULL OR vehicle_registration_no = '')
+        AND vehicle_id IS NOT NULL 
+        AND vehicle_id IN (SELECT id FROM vehicles);
+    `);
+
+    // 2. Re-link any orphaned vehicle_id using vehicle_registration_no
+    db.exec(`
+      UPDATE routes SET vehicle_id = (
+        SELECT v.id FROM vehicles v 
+        WHERE LOWER(TRIM(v.registration_no)) = LOWER(TRIM(routes.vehicle_registration_no))
+        ORDER BY v.id DESC LIMIT 1
+      )
+      WHERE vehicle_registration_no IS NOT NULL 
+        AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles));
+    `);
+  } catch (e) {
+    console.warn('[Database] Route healing warning:', e.message);
+  }
+}
+
+function backupRoutesToFile() {
+  try {
+    const routes = db.prepare('SELECT * FROM routes').all();
+    if (routes && routes.length > 0) {
+      fs.writeFileSync(routesBackupPath, JSON.stringify(routes, null, 2), 'utf8');
+      console.log(`[Backup] Safely persisted ${routes.length} vehicle routes to routes_backup.json`);
+    }
+  } catch (err) {
+    console.error('[Backup Error]:', err.message);
+  }
+}
+
+function restoreRoutesFromFile() {
+  try {
+    if (!fs.existsSync(routesBackupPath)) return;
+    const raw = fs.readFileSync(routesBackupPath, 'utf8');
+    const backupRoutes = JSON.parse(raw);
+    if (!Array.isArray(backupRoutes) || backupRoutes.length === 0) return;
+
+    const existingIds = new Set(db.prepare('SELECT id FROM routes').all().map(r => r.id));
+    const insertRoute = db.prepare(`
+      INSERT OR IGNORE INTO routes (
+        id, vehicle_id, route_name, start_location_name, start_address, start_lat, start_lng,
+        end_location_name, end_address, end_lat, end_lng, total_distance_km, estimated_travel_time_min,
+        overview_polyline, route_color, waypoints_json, toll_gates_json, alternative_routes_json,
+        trip_date, end_trip_date, start_trip_time, end_trip_time, is_active,
+        total_toll_fee, stoppages_count, toll_gates_count, vehicle_registration_no, operational_status,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    let restored = 0;
+    const restoreTx = db.transaction((rows) => {
+      for (const r of rows) {
+        if (!existingIds.has(r.id)) {
+          let regNo = r.vehicle_registration_no ? r.vehicle_registration_no.trim().toUpperCase() : null;
+          let vId = r.vehicle_id;
+          if (!vId && regNo) {
+            const vRow = db.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1').get(regNo);
+            if (vRow) vId = vRow.id;
+          }
+          insertRoute.run(
+            r.id, vId || null, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
+            r.end_location_name, r.end_address || '', r.end_lat, r.end_lng, r.total_distance_km, r.estimated_travel_time_min,
+            r.overview_polyline || '', r.route_color || '#E60012', r.waypoints_json || '[]', r.toll_gates_json || '[]',
+            r.alternative_routes_json || '[]', r.trip_date || null, r.end_trip_date || r.trip_date || null, r.start_trip_time || null, r.end_trip_time || null,
+            r.is_active !== undefined ? r.is_active : 1,
+            Number(r.total_toll_fee) || 0, Number(r.stoppages_count) || 0, Number(r.toll_gates_count) || 0, regNo || null,
+            r.operational_status || 'stop',
+            r.created_at || new Date().toISOString(), r.updated_at || new Date().toISOString()
+          );
+          existingIds.add(r.id);
+          restored++;
+        }
+      }
+    });
+    restoreTx(backupRoutes);
+    if (restored > 0) {
+      console.log(`[Backup] Safely restored ${restored} missing routes from routes_backup.json`);
+    }
+  } catch (err) {
+    console.error('[Restore Error]:', err.message);
+  }
+}
+
 initializeDatabase();
 seedData();
+restoreRoutesFromFile();
+healAndLinkRoutes();
+backupRoutesToFile();
+
+db.backupRoutesToFile = backupRoutesToFile;
+db.restoreRoutesFromFile = restoreRoutesFromFile;
+db.healAndLinkRoutes = healAndLinkRoutes;
 
 module.exports = db;

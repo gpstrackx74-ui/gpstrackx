@@ -697,93 +697,65 @@ const supabaseService = {
         syncVehiclesTx(vehRes.rows);
       }
 
-      // 3. Sync Routes
+      // 3. Sync Routes (Safely restore missing routes without EVER overwriting local fleet routes)
       if (routeRes && routeRes.rows.length > 0) {
-        const upsertRoute = localDb.prepare(`
-          INSERT INTO routes (
+        const existingRouteIds = new Set(localDb.prepare('SELECT id FROM routes').all().map(r => r.id));
+        const insertRoute = localDb.prepare(`
+          INSERT OR IGNORE INTO routes (
             id, vehicle_id, route_name, start_location_name, start_address, start_lat, start_lng,
             end_location_name, end_address, end_lat, end_lng, total_distance_km, estimated_travel_time_min,
             overview_polyline, route_color, waypoints_json, toll_gates_json, alternative_routes_json,
             trip_date, end_trip_date, start_trip_time, end_trip_time, is_active,
             total_toll_fee, stoppages_count, toll_gates_count, vehicle_registration_no, operational_status
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            vehicle_id = COALESCE(excluded.vehicle_id, routes.vehicle_id),
-            route_name = excluded.route_name,
-            start_location_name = excluded.start_location_name,
-            start_address = excluded.start_address,
-            start_lat = excluded.start_lat,
-            start_lng = excluded.start_lng,
-            end_location_name = excluded.end_location_name,
-            end_address = excluded.end_address,
-            end_lat = excluded.end_lat,
-            end_lng = excluded.end_lng,
-            total_distance_km = excluded.total_distance_km,
-            estimated_travel_time_min = excluded.estimated_travel_time_min,
-            overview_polyline = excluded.overview_polyline,
-            route_color = excluded.route_color,
-            waypoints_json = excluded.waypoints_json,
-            toll_gates_json = excluded.toll_gates_json,
-            alternative_routes_json = excluded.alternative_routes_json,
-            trip_date = excluded.trip_date,
-            end_trip_date = excluded.end_trip_date,
-            start_trip_time = excluded.start_trip_time,
-            end_trip_time = excluded.end_trip_time,
-            is_active = excluded.is_active,
-            total_toll_fee = excluded.total_toll_fee,
-            stoppages_count = excluded.stoppages_count,
-            toll_gates_count = excluded.toll_gates_count,
-            vehicle_registration_no = COALESCE(excluded.vehicle_registration_no, routes.vehicle_registration_no),
-            operational_status = excluded.operational_status,
-            updated_at = CURRENT_TIMESTAMP
         `);
+
         const syncRoutesTx = localDb.transaction((routes) => {
           for (const r of routes) {
-            // Reconnect local vehicle ID by registration number if available
-            let regNo = r.vehicle_registration_no ? r.vehicle_registration_no.trim() : null;
+            // NEVER overwrite existing local SQLite routes
+            if (existingRouteIds.has(r.id)) {
+              continue;
+            }
+
+            let regNo = r.vehicle_registration_no ? r.vehicle_registration_no.trim().toUpperCase() : null;
             if (!regNo && r.route_name) {
               const match = r.route_name.match(/^([A-Z]{2}[0-9]{1,2}[A-Z]{1,3}[0-9]{4})/i);
-              if (match) regNo = match[1];
+              if (match) regNo = match[1].toUpperCase();
             }
 
             let localVehId = null;
-            if (r.vehicle_id) {
+            if (regNo) {
+              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?)) ORDER BY id DESC LIMIT 1').get(regNo);
+              if (locV) localVehId = locV.id;
+            }
+            if (!localVehId && r.vehicle_id) {
               const checkId = localDb.prepare('SELECT id FROM vehicles WHERE id = ?').get(r.vehicle_id);
               if (checkId) localVehId = checkId.id;
             }
-            if (!localVehId && regNo) {
-              const locV = localDb.prepare('SELECT id FROM vehicles WHERE LOWER(TRIM(registration_no)) = LOWER(TRIM(?))').get(regNo);
-              if (locV) {
-                const existingCount = localDb.prepare('SELECT COUNT(*) as cnt FROM routes WHERE vehicle_id = ?').get(locV.id);
-                if (existingCount && existingCount.cnt > 0) {
-                  // Vehicle already has its own fresh routes in SQLite. Do NOT inject stale cloud routes!
-                  continue;
-                }
-                localVehId = locV.id;
-              }
-            }
 
-            upsertRoute.run(
-              r.id, localVehId, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
-              r.end_location_name, r.end_address || '', r.end_lat, r.end_lng, r.total_distance_km, r.estimated_travel_time_min,
-              r.overview_polyline || '', r.route_color || '#E60012', r.waypoints_json || '[]', r.toll_gates_json || '[]',
-              r.alternative_routes_json || '[]', r.trip_date || null, r.end_trip_date || r.trip_date || null, r.start_trip_time || null, r.end_trip_time || null,
-              r.is_active !== undefined ? r.is_active : 1,
-              Number(r.total_toll_fee) || 0, Number(r.stoppages_count) || 0, Number(r.toll_gates_count) || 0, regNo || null,
-              r.operational_status || 'stop'
-            );
+            try {
+              insertRoute.run(
+                r.id, localVehId, r.route_name, r.start_location_name, r.start_address || '', r.start_lat, r.start_lng,
+                r.end_location_name, r.end_address || '', r.end_lat, r.end_lng, r.total_distance_km, r.estimated_travel_time_min,
+                r.overview_polyline || '', r.route_color || '#E60012', r.waypoints_json || '[]', r.toll_gates_json || '[]',
+                r.alternative_routes_json || '[]', r.trip_date || null, r.end_trip_date || r.trip_date || null, r.start_trip_time || null, r.end_trip_time || null,
+                r.is_active !== undefined ? r.is_active : 1,
+                Number(r.total_toll_fee) || 0, Number(r.stoppages_count) || 0, Number(r.toll_gates_count) || 0, regNo || null,
+                r.operational_status || 'stop'
+              );
+              existingRouteIds.add(r.id);
+            } catch (_) {}
           }
         });
         syncRoutesTx(routeRes.rows);
 
-        // Reconcile and heal routes linkage in local database ONLY if vehicle has 0 routes
+        // Reconcile and heal routes linkage in local database permanently
         try {
           localDb.prepare(`
             UPDATE routes SET vehicle_id = (
               SELECT v.id FROM vehicles v 
               WHERE LOWER(TRIM(v.registration_no)) = LOWER(TRIM(routes.vehicle_registration_no))
-                AND (SELECT COUNT(*) FROM routes r2 WHERE r2.vehicle_id = v.id) = 0
-              LIMIT 1
+              ORDER BY v.id DESC LIMIT 1
             )
             WHERE vehicle_registration_no IS NOT NULL 
               AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles))
@@ -797,6 +769,10 @@ const supabaseService = {
               AND vehicle_id IS NOT NULL 
               AND vehicle_id IN (SELECT id FROM vehicles)
           `).run();
+
+          if (typeof localDb.backupRoutesToFile === 'function') {
+            localDb.backupRoutesToFile();
+          }
         } catch (_) { }
       }
 

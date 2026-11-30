@@ -118,6 +118,7 @@ const AppContent: React.FC = () => {
   const handleViewVehicle = (id: number, trip?: any, source?: 'assigned-vehicle' | 'trip-history') => {
     setPreviousTab(currentTab === 'vehicles' ? 'vehicles' : currentTab === 'history' ? 'history' : 'dashboard');
     setSelectedVehicleId(id);
+    setAdminMapViewVehicleId(id);
     setSelectedHistoricalTrip(trip || null);
     setViewSource(source || (trip ? 'trip-history' : 'assigned-vehicle'));
     setCurrentTab('vehicle-tracking');

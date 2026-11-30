@@ -270,6 +270,8 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
           selectTrip(chosen);
         } else if (data.activeRoute && !isUserManualDateFilter) {
           selectTrip(data.activeRoute);
+        } else if (tripsList.length > 0 && !isUserManualDateFilter) {
+          selectTrip(tripsList[0]);
         } else {
           setActiveRoute(null);
           setStoppages([]);

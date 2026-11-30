@@ -692,7 +692,7 @@ app.get('/api/dashboard/stats', authenticateToken, (req, res) => {
   const avgSpeed = avgSpeedRow && avgSpeedRow.avgSpeed ? parseFloat(avgSpeedRow.avgSpeed.toFixed(1)) : 0;
 
   const totalUsers = isAdmin ? db.prepare('SELECT COUNT(*) as count FROM users').get().count : 1;
-  const totalRoutes = db.prepare(`SELECT COUNT(*) as count FROM routes r JOIN vehicles v ON r.vehicle_id = v.id ${vehicleFilter}`).get(...params).count;
+  const totalRoutes = db.prepare(`SELECT COUNT(*) as count FROM routes r JOIN vehicles v ON (r.vehicle_id = v.id OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(v.registration_no)))) ${vehicleFilter}`).get(...params).count;
 
   // Recent vehicles with route info
   const recentVehiclesQuery = `
@@ -701,8 +701,8 @@ app.get('/api/dashboard/stats', authenticateToken, (req, res) => {
     LEFT JOIN users u ON v.assigned_user_id = u.id
     LEFT JOIN routes r ON r.id = (
       SELECT id FROM routes 
-      WHERE vehicle_id = v.id AND is_active = 1 
-      ORDER BY id DESC LIMIT 1
+      WHERE (vehicle_id = v.id OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
+      ORDER BY is_active DESC, id DESC LIMIT 1
     )
     ${vehicleFilter}
     ORDER BY v.updated_at DESC
@@ -806,8 +806,8 @@ app.get('/api/vehicles', authenticateToken, (req, res) => {
     LEFT JOIN users u ON v.assigned_user_id = u.id
     LEFT JOIN routes r ON r.id = (
       SELECT id FROM routes 
-      WHERE vehicle_id = v.id AND is_active = 1 
-      ORDER BY id DESC LIMIT 1
+      WHERE (vehicle_id = v.id OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
+      ORDER BY is_active DESC, id DESC LIMIT 1
     )
     ${whereClause}
     ORDER BY v.id DESC
@@ -830,6 +830,9 @@ app.get('/api/vehicles/:id/trips', authenticateToken, (req, res) => {
   }
 
   try {
+    const vInfo = db.prepare('SELECT registration_no FROM vehicles WHERE id = ?').get(vehicleId);
+    const regNo = (vInfo?.registration_no || '').trim();
+
     let trips = db.prepare(`
       SELECT r.*,
         (SELECT COUNT(*) FROM stoppages WHERE route_id = r.id) as sql_stoppages_count,
@@ -837,44 +840,19 @@ app.get('/api/vehicles/:id/trips', authenticateToken, (req, res) => {
         v.stoppages_count as veh_stoppages_count,
         v.total_toll_fee as veh_total_toll_fee
       FROM routes r
-      LEFT JOIN vehicles v ON r.vehicle_id = v.id
+      LEFT JOIN vehicles v ON (r.vehicle_id = v.id)
       WHERE r.vehicle_id = ?
+         OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(?)))
       ORDER BY r.id DESC
-    `).all(vehicleId);
+    `).all(vehicleId, regNo);
 
-    // Fallback healing only if vehicle currently has 0 routes: check for unlinked orphaned routes
-    if (trips.length === 0) {
-      const vInfo = db.prepare('SELECT registration_no FROM vehicles WHERE id = ?').get(vehicleId);
-      if (vInfo && vInfo.registration_no) {
-        const orphaned = db.prepare(`
-          SELECT r.*,
-            (SELECT COUNT(*) FROM stoppages WHERE route_id = r.id) as sql_stoppages_count,
-            (SELECT COALESCE(SUM(charges), 0) FROM manual_toll_gates WHERE route_id = r.id) as sql_tolls_amount,
-            0 as veh_stoppages_count,
-            0 as veh_total_toll_fee
-          FROM routes r
-          WHERE (r.vehicle_id IS NULL OR r.vehicle_id NOT IN (SELECT id FROM vehicles))
-            AND r.vehicle_registration_no IS NOT NULL
-            AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(?))
-          ORDER BY r.id DESC
-        `).all(vInfo.registration_no);
-
-        if (orphaned.length > 0) {
-          const linkStmt = db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?');
-          orphaned.forEach(o => {
-            try { linkStmt.run(vehicleId, o.id); } catch (_) {}
-          });
-          trips = db.prepare(`
-            SELECT r.*,
-              (SELECT COUNT(*) FROM stoppages WHERE route_id = r.id) as sql_stoppages_count,
-              (SELECT COALESCE(SUM(charges), 0) FROM manual_toll_gates WHERE route_id = r.id) as sql_tolls_amount,
-              v.stoppages_count as veh_stoppages_count,
-              v.total_toll_fee as veh_total_toll_fee
-            FROM routes r
-            LEFT JOIN vehicles v ON r.vehicle_id = v.id
-            WHERE r.vehicle_id = ?
-            ORDER BY r.id DESC
-          `).all(vehicleId);
+    // Auto-heal vehicle_id on matching routes so they remain tightly bound
+    if (trips.length > 0) {
+      const vIdInt = parseInt(vehicleId);
+      const healStmt = db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?');
+      for (const t of trips) {
+        if (t.vehicle_id !== vIdInt) {
+          try { healStmt.run(vIdInt, t.id); } catch (_) {}
         }
       }
     }
@@ -1068,28 +1046,18 @@ app.get('/api/vehicles/:id', authenticateToken, (req, res) => {
     }
   }
 
-  // Get active route details for this specific vehicle ID (fallback to latest recorded route)
-  let activeRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? AND is_active = 1 ORDER BY id DESC LIMIT 1').get(vehicleId);
+  // Get active route details for this specific vehicle (by vehicle_id or vehicle_registration_no)
+  let activeRoute = db.prepare(`
+    SELECT * FROM routes 
+    WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+    ORDER BY is_active DESC, id DESC LIMIT 1
+  `).get(vehicleId, vehicle.registration_no || '');
 
-  if (!activeRoute) {
-    activeRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? ORDER BY id DESC LIMIT 1').get(vehicleId);
-  }
-
-  // Secondary fallback: if route was created with matching registration but unlinked vehicle_id
-  if (!activeRoute && vehicle.registration_no) {
-    activeRoute = db.prepare(`
-      SELECT * FROM routes 
-      WHERE vehicle_registration_no IS NOT NULL 
-        AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))
-        AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles))
-      ORDER BY id DESC LIMIT 1
-    `).get(vehicle.registration_no);
-    if (activeRoute) {
-      // Re-link vehicle_id permanently
-      try {
-        db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?').run(vehicle.id, activeRoute.id);
-      } catch (_) {}
-    }
+  // Automatically heal and bind route to vehicle ID permanently
+  if (activeRoute && activeRoute.vehicle_id !== vehicle.id) {
+    try {
+      db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?').run(vehicle.id, activeRoute.id);
+    } catch (_) {}
   }
 
   let stoppages = [];
@@ -2630,32 +2598,34 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
       const currentVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
       const vehicleRegNo = (currentVehicle?.registration_no || `TRUCK-${vId}`).trim().toUpperCase();
 
-      // Clear previous routes/stoppages/tolls for this vehicle ONLY on incoming batch dates
-      // This permanently preserves all trips on other dates for the same vehicle without data loss!
-      const incomingDates = Array.from(new Set(vTrips.map(t => t.sD).filter(Boolean)));
-      if (incomingDates.length > 0) {
-        const placeholders = incomingDates.map(() => '?').join(',');
-        db.prepare(`
-          DELETE FROM stoppages WHERE route_id IN (
-            SELECT id FROM routes 
-            WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
-              AND trip_date IN (${placeholders})
-          )
-        `).run(vId, vehicleRegNo, ...incomingDates);
+      // Replace exact duplicate trips for this vehicle only if exact same date & start time are re-imported
+      // All other trips across all dates and times are permanently kept without data loss!
+      for (const tItem of vTrips) {
+        if (tItem.sD && tItem.sT) {
+          try {
+            db.prepare(`
+              DELETE FROM stoppages WHERE route_id IN (
+                SELECT id FROM routes 
+                WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+                  AND trip_date = ? AND start_trip_time = ?
+              )
+            `).run(vId, vehicleRegNo, tItem.sD, tItem.sT);
 
-        db.prepare(`
-          DELETE FROM manual_toll_gates WHERE route_id IN (
-            SELECT id FROM routes 
-            WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
-              AND trip_date IN (${placeholders})
-          )
-        `).run(vId, vehicleRegNo, ...incomingDates);
+            db.prepare(`
+              DELETE FROM manual_toll_gates WHERE route_id IN (
+                SELECT id FROM routes 
+                WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+                  AND trip_date = ? AND start_trip_time = ?
+              )
+            `).run(vId, vehicleRegNo, tItem.sD, tItem.sT);
 
-        db.prepare(`
-          DELETE FROM routes 
-          WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
-            AND trip_date IN (${placeholders})
-        `).run(vId, vehicleRegNo, ...incomingDates);
+            db.prepare(`
+              DELETE FROM routes 
+              WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+                AND trip_date = ? AND start_trip_time = ?
+            `).run(vId, vehicleRegNo, tItem.sD, tItem.sT);
+          } catch (_) {}
+        }
       }
 
       // Mark older routes for this vehicle as inactive (is_active = 0) so the newest trip becomes active
@@ -2932,7 +2902,11 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
   try {
     batchTx();
 
-    // Async sync created routes and vehicles to Supabase
+    if (typeof db.backupRoutesToFile === 'function') {
+      db.backupRoutesToFile();
+    }
+
+    // Async sync created routes and vehicles to Supabase safely without wiping cloud routes
     (async () => {
       try {
         for (const [vId, vTrips] of vehicleTripsMap.entries()) {
@@ -2940,45 +2914,12 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           if (updatedVehicle) {
             await supabaseService.syncVehicle(updatedVehicle);
             try {
-              const incomingDates = Array.from(new Set((vTrips || []).map(t => t.sD).filter(Boolean)));
-              if (incomingDates.length > 0) {
-                // Delete child rows first in Supabase for incoming dates only
-                await supabaseService.query(`
-                  DELETE FROM stoppages WHERE route_id IN (
-                    SELECT id FROM routes 
-                    WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2))))
-                      AND trip_date = ANY($3::text[])
-                  )
-                `, [vId, updatedVehicle.registration_no, incomingDates]);
-
-                await supabaseService.query(`
-                  DELETE FROM manual_toll_gates WHERE route_id IN (
-                    SELECT id FROM routes 
-                    WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2))))
-                      AND trip_date = ANY($3::text[])
-                  )
-                `, [vId, updatedVehicle.registration_no, incomingDates]);
-
-                await supabaseService.query(`
-                  DELETE FROM vehicle_allocations WHERE route_id IN (
-                    SELECT id FROM routes 
-                    WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2))))
-                      AND trip_date = ANY($3::text[])
-                  )
-                `, [vId, updatedVehicle.registration_no, incomingDates]);
-
-                await supabaseService.query(
-                  'DELETE FROM routes WHERE (vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))) AND trip_date = ANY($3::text[])',
-                  [vId, updatedVehicle.registration_no, incomingDates]
-                );
-              }
-
               await supabaseService.query(
                 'UPDATE routes SET is_active = 0 WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
                 [vId, updatedVehicle.registration_no]
               );
             } catch (e) {
-              console.error('[Supabase Delete Old Routes Error]:', e.message);
+              console.error('[Supabase Route Active Update Error]:', e.message);
             }
           }
         }
@@ -3265,6 +3206,9 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
 
   try {
     const newRouteId = saveTx();
+    if (typeof db.backupRoutesToFile === 'function') {
+      db.backupRoutesToFile();
+    }
     const targetVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicle_id);
     if (targetVehicle) {
       // 1. Sync vehicle to cloud database FIRST so foreign keys exist
@@ -3419,6 +3363,9 @@ app.put('/api/routes/:id', authenticateToken, requireAdmin, async (req, res) => 
     } catch (_) { }
 
     await supabaseService.syncRoute(updatedRoute);
+    if (typeof db.backupRoutesToFile === 'function') {
+      db.backupRoutesToFile();
+    }
 
     res.json({ success: true, message: 'Route updated successfully', route: updatedRoute });
   } catch (err) {
@@ -3442,6 +3389,10 @@ app.delete('/api/routes/:id', authenticateToken, requireAdmin, async (req, res) 
       if (nextActive) {
         db.prepare('UPDATE routes SET is_active = 1 WHERE id = ?').run(nextActive.id);
       }
+    }
+
+    if (typeof db.backupRoutesToFile === 'function') {
+      db.backupRoutesToFile();
     }
 
     res.json({ message: 'Route trip record deleted successfully from history' });
