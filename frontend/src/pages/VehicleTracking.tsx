@@ -32,6 +32,35 @@ import {
   FastForward
 } from 'lucide-react';
 
+// Helper to format any time string ("HH:mm", "H:mm", "HH:mm:ss", "12hr") to clean "hh:mm AM/PM"
+function formatTimeTo12Hour(timeStr: string | undefined | null): string {
+  if (!timeStr) return '';
+  const s = String(timeStr).trim();
+  const match = s.match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/i);
+  if (!match) return s;
+  let h = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  const ampm = match[3] ? match[3].toUpperCase() : (h >= 12 ? 'PM' : 'AM');
+  if (!match[3]) {
+    h = h % 12 === 0 ? 12 : h % 12;
+  }
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')} ${ampm}`;
+}
+
+// Convert any time string (HH:mm, hh:mm AM/PM) to total minutes from midnight (0..1439)
+function timeToMinutes(timeStr: string | undefined | null): number | null {
+  if (!timeStr) return null;
+  const s = String(timeStr).trim();
+  const match = s.match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/i);
+  if (!match) return null;
+  let h = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  const ampm = match[3] ? match[3].toLowerCase() : null;
+  if (ampm === 'pm' && h < 12) h += 12;
+  if (ampm === 'am' && h === 12) h = 0;
+  return h * 60 + m;
+}
+
 interface VehicleTrackingProps {
   vehicleId: number;
   historicalTrip?: any | null;
@@ -88,6 +117,21 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
   const isToday = React.useMemo(() => {
     return Boolean(!effectiveDate || effectiveDate >= todayYMD);
   }, [effectiveDate, todayYMD]);
+
+  // Trips specifically falling on the currently inspected date, sorted by start/loading time
+  const tripsOnSelectedDate = React.useMemo(() => {
+    const targetYMD = normalizeToYMD(selectedDate || fromDate || activeRoute?.trip_date || todayYMD);
+    if (!targetYMD) return [];
+    return allTrips.filter((t: any) => {
+      const d1 = normalizeToYMD(t.trip_date || (t.created_at ? t.created_at.split('T')[0] : ''));
+      const d2 = normalizeToYMD(t.end_trip_date || t.trip_date || d1);
+      return d1 === targetYMD || (d1 <= targetYMD && d2 >= targetYMD);
+    }).sort((a: any, b: any) => {
+      const m1 = timeToMinutes(a.start_trip_time) ?? 0;
+      const m2 = timeToMinutes(b.start_trip_time) ?? 0;
+      return m1 - m2;
+    });
+  }, [allTrips, selectedDate, fromDate, activeRoute?.trip_date, todayYMD]);
 
   // Operational status resolution
   const vehicleStatusRaw = String(vehicle?.status || '').toLowerCase().trim();
@@ -188,79 +232,44 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
 
       // If a specific historical trip was passed from Trip History, display it with full route details
       if (historicalTrip) {
-        setActiveRoute(historicalTrip);
-        const rDate = normalizeToYMD(historicalTrip.trip_date || (historicalTrip.created_at ? historicalTrip.created_at.split('T')[0] : ''));
-        if (rDate) {
-          setSelectedDate(rDate);
-          setFromDate(rDate);
-          setToDate(rDate);
-        }
-        try {
-          if (Array.isArray(historicalTrip.waypoints) && historicalTrip.waypoints.length > 0) {
-            setStoppages(historicalTrip.waypoints);
-          } else if (historicalTrip.waypoints_json) {
-            const wp = typeof historicalTrip.waypoints_json === 'string' ? JSON.parse(historicalTrip.waypoints_json) : historicalTrip.waypoints_json;
-            if (Array.isArray(wp)) setStoppages(wp);
-          }
-        } catch (_) { }
-        try {
-          if (historicalTrip.toll_gates_json) {
-            const tg = typeof historicalTrip.toll_gates_json === 'string' ? JSON.parse(historicalTrip.toll_gates_json) : historicalTrip.toll_gates_json;
-            if (Array.isArray(tg)) setManualTolls(tg);
-          }
-        } catch (_) { }
+        selectTrip(historicalTrip);
       } else if (isInitial || !selectedDate || !isUserManualDateFilter) {
         if (data.activeRoute) {
-          setActiveRoute(data.activeRoute);
-          const rDate = normalizeToYMD(data.activeRoute.trip_date || (data.activeRoute.created_at ? data.activeRoute.created_at.split('T')[0] : ''));
-          if (rDate && !selectedDate) {
-            setSelectedDate(rDate);
-            setFromDate(rDate);
-            setToDate(rDate);
-          }
+          selectTrip(data.activeRoute);
         } else if (tripsList.length > 0) {
-          // If no activeRoute flag but recorded journeys exist, show the latest recorded trip!
-          const latestTrip = tripsList[0];
-          setActiveRoute(latestTrip);
-          const rDate = normalizeToYMD(latestTrip.trip_date || (latestTrip.created_at ? latestTrip.created_at.split('T')[0] : ''));
-          if (rDate && !selectedDate) {
-            setSelectedDate(rDate);
-            setFromDate(rDate);
-            setToDate(rDate);
-          }
+          selectTrip(tripsList[0]);
+        } else {
+          setActiveRoute(null);
+          setStoppages([]);
+          setManualTolls([]);
         }
-        setStoppages(data.stoppages || []);
-        setManualTolls(data.manualTolls || []);
       } else {
-        // User has a selected date, find trip matching selectedDate
+        // User has a selected date, find trip matching selectedDate and time
         const targetYMD = normalizeToYMD(selectedDate);
-        const matchingTrip = tripsList.find((t: any) => {
+        const tripsOnDate = tripsList.filter((t: any) => {
           const d1 = normalizeToYMD(t.trip_date || (t.created_at ? t.created_at.split('T')[0] : ''));
           const d2 = normalizeToYMD(t.end_trip_date || t.trip_date || d1);
           return d1 === targetYMD || (d1 <= targetYMD && d2 >= targetYMD);
         });
 
-        if (matchingTrip) {
-          setActiveRoute(matchingTrip);
-          try {
-            if (Array.isArray(matchingTrip.waypoints) && matchingTrip.waypoints.length > 0) {
-              setStoppages(matchingTrip.waypoints);
-            } else if (matchingTrip.waypoints_json) {
-              const wp = typeof matchingTrip.waypoints_json === 'string' ? JSON.parse(matchingTrip.waypoints_json) : matchingTrip.waypoints_json;
-              if (Array.isArray(wp)) setStoppages(wp);
-            }
-          } catch (_) { }
-          try {
-            if (matchingTrip.toll_gates_json) {
-              const tg = typeof matchingTrip.toll_gates_json === 'string' ? JSON.parse(matchingTrip.toll_gates_json) : matchingTrip.toll_gates_json;
-              if (Array.isArray(tg)) setManualTolls(tg);
-            }
-          } catch (_) { }
+        if (tripsOnDate.length > 0) {
+          const inputMins = timeToMinutes(fromTime);
+          let chosen = null;
+          if (inputMins !== null) {
+            chosen = tripsOnDate.find((t: any) => {
+              const sM = timeToMinutes(t.start_trip_time);
+              const eM = timeToMinutes(t.end_trip_time);
+              if (sM !== null && Math.abs(sM - inputMins) <= 30) return true;
+              if (sM !== null && eM !== null && inputMins >= sM && inputMins <= eM) return true;
+              return false;
+            });
+          }
+          if (!chosen) {
+            chosen = tripsOnDate.find((t: any) => t.is_active) || tripsOnDate[0];
+          }
+          selectTrip(chosen);
         } else if (data.activeRoute && !isUserManualDateFilter) {
-          // Fallback to active route if viewing current route
-          setActiveRoute(data.activeRoute);
-          setStoppages(data.stoppages || []);
-          setManualTolls(data.manualTolls || []);
+          selectTrip(data.activeRoute);
         } else {
           setActiveRoute(null);
           setStoppages([]);
@@ -279,6 +288,49 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
     }
   };
 
+  const selectTrip = (trip: any) => {
+    setActiveRoute(trip);
+    const rDate = normalizeToYMD(trip.trip_date || (trip.created_at ? trip.created_at.split('T')[0] : ''));
+    const eDate = normalizeToYMD(trip.end_trip_date || trip.trip_date || rDate);
+    if (rDate) {
+      setSelectedDate(rDate);
+      setFromDate(rDate);
+      setToDate(eDate || rDate);
+    }
+    if (trip.start_trip_time) {
+      setFromTime(formatTimeTo12Hour(trip.start_trip_time));
+    }
+    if (trip.end_trip_time) {
+      setToTime(formatTimeTo12Hour(trip.end_trip_time));
+    }
+
+    try {
+      if (Array.isArray(trip.waypoints) && trip.waypoints.length > 0) {
+        setStoppages(trip.waypoints);
+      } else if (trip.waypoints_json) {
+        const wp = typeof trip.waypoints_json === 'string' ? JSON.parse(trip.waypoints_json) : trip.waypoints_json;
+        if (Array.isArray(wp)) setStoppages(wp);
+      } else {
+        setStoppages([]);
+      }
+    } catch (_) {
+      setStoppages([]);
+    }
+
+    try {
+      if (Array.isArray(trip.toll_gates) && trip.toll_gates.length > 0) {
+        setManualTolls(trip.toll_gates);
+      } else if (trip.toll_gates_json) {
+        const tg = typeof trip.toll_gates_json === 'string' ? JSON.parse(trip.toll_gates_json) : trip.toll_gates_json;
+        if (Array.isArray(tg)) setManualTolls(tg);
+      } else {
+        setManualTolls([]);
+      }
+    } catch (_) {
+      setManualTolls([]);
+    }
+  };
+
   const handleDateChange = (newDate: string, tripsList = allTrips) => {
     setIsUserManualDateFilter(true);
     const ymd = normalizeToYMD(newDate);
@@ -288,31 +340,95 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
 
     if (!ymd) return;
 
-    // Check if any trip exists on this date
-    const found = tripsList.find((t: any) => {
+    const tripsOnDate = tripsList.filter((t: any) => {
       const d1 = normalizeToYMD(t.trip_date || (t.created_at ? t.created_at.split('T')[0] : ''));
       const d2 = normalizeToYMD(t.end_trip_date || t.trip_date || d1);
       return d1 === ymd || (d1 <= ymd && d2 >= ymd);
     });
 
-    if (found) {
-      setActiveRoute(found);
-      try {
-        if (Array.isArray(found.waypoints) && found.waypoints.length > 0) {
-          setStoppages(found.waypoints);
-        } else if (found.waypoints_json) {
-          const wp = typeof found.waypoints_json === 'string' ? JSON.parse(found.waypoints_json) : found.waypoints_json;
-          if (Array.isArray(wp)) setStoppages(wp);
-        }
-      } catch (_) { }
-      try {
-        if (found.toll_gates_json) {
-          const tg = typeof found.toll_gates_json === 'string' ? JSON.parse(found.toll_gates_json) : found.toll_gates_json;
-          if (Array.isArray(tg)) setManualTolls(tg);
-        }
-      } catch (_) { }
+    if (tripsOnDate.length > 0) {
+      const inputMins = timeToMinutes(fromTime);
+      let chosen = null;
+      if (inputMins !== null) {
+        chosen = tripsOnDate.find((t: any) => {
+          const sM = timeToMinutes(t.start_trip_time);
+          const eM = timeToMinutes(t.end_trip_time);
+          if (sM !== null && Math.abs(sM - inputMins) <= 30) return true;
+          if (sM !== null && eM !== null && inputMins >= sM && inputMins <= eM) return true;
+          return false;
+        });
+      }
+      if (!chosen) {
+        chosen = tripsOnDate.find((t: any) => t.is_active) || tripsOnDate[0];
+      }
+      selectTrip(chosen);
     } else {
-      // Clear route, stoppages and tolls so map is completely empty/blank and details reset to zero
+      setActiveRoute(null);
+      setStoppages([]);
+      setManualTolls([]);
+    }
+  };
+
+  const handleTimeChange = (newVal: string, isFrom = true) => {
+    if (isFrom) {
+      setFromTime(newVal);
+    } else {
+      setToTime(newVal);
+    }
+    setIsUserManualDateFilter(true);
+
+    const targetYMD = normalizeToYMD(selectedDate || fromDate || activeRoute?.trip_date || todayYMD);
+    if (!targetYMD) return;
+
+    const tripsOnDate = allTrips.filter((t: any) => {
+      const d1 = normalizeToYMD(t.trip_date || (t.created_at ? t.created_at.split('T')[0] : ''));
+      const d2 = normalizeToYMD(t.end_trip_date || t.trip_date || d1);
+      return d1 === targetYMD || (d1 <= targetYMD && d2 >= targetYMD);
+    });
+
+    if (tripsOnDate.length === 0) {
+      setActiveRoute(null);
+      setStoppages([]);
+      setManualTolls([]);
+      return;
+    }
+
+    const inputMins = timeToMinutes(newVal);
+    if (inputMins === null) return;
+
+    // Find trip matching this time on this date
+    let matchingTrip = tripsOnDate.find((t: any) => {
+      const sM = timeToMinutes(t.start_trip_time);
+      const eM = timeToMinutes(t.end_trip_time);
+      if (sM !== null && Math.abs(sM - inputMins) <= 30) return true;
+      if (sM !== null && eM !== null && inputMins >= sM && inputMins <= eM) return true;
+      return false;
+    });
+
+    // Closest start time fallback within 60 minutes
+    if (!matchingTrip) {
+      let minDiff = 61;
+      tripsOnDate.forEach((t: any) => {
+        const sM = timeToMinutes(t.start_trip_time);
+        if (sM !== null) {
+          const diff = Math.abs(sM - inputMins);
+          if (diff < minDiff) {
+            minDiff = diff;
+            matchingTrip = t;
+          }
+        }
+      });
+    }
+
+    if (matchingTrip) {
+      selectTrip(matchingTrip);
+      if (isFrom) {
+        setFromTime(newVal);
+      } else {
+        setToTime(newVal);
+      }
+    } else {
+      // User entered a time with no trip on this date
       setActiveRoute(null);
       setStoppages([]);
       setManualTolls([]);
@@ -902,8 +1018,10 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
               <input
                 type="text"
                 value={fromTime}
-                onChange={(e) => setFromTime(e.target.value)}
-                className="w-16 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
+                onChange={(e) => handleTimeChange(e.target.value, true)}
+                placeholder="Loading Time"
+                title="Loading Time (Start Time)"
+                className="w-20 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
               />
             </div>
 
@@ -919,8 +1037,10 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
               <input
                 type="text"
                 value={toTime}
-                onChange={(e) => setToTime(e.target.value)}
-                className="w-16 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
+                onChange={(e) => handleTimeChange(e.target.value, false)}
+                placeholder="Unloading Time"
+                title="Unloading Time (End Time)"
+                className="w-20 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
               />
             </div>
 
@@ -993,6 +1113,37 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
                 30 Days
               </button>
             </div>
+
+            {/* Same Date Multiple Trips Quick Switcher */}
+            {tripsOnSelectedDate.length > 1 && (
+              <div className="flex items-center gap-1.5 flex-wrap pl-2 border-l border-slate-200">
+                <span className="text-[11px] font-bold text-slate-600 flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5 text-[#E60012]" />
+                  <span>Trips ({tripsOnSelectedDate.length}):</span>
+                </span>
+                {tripsOnSelectedDate.map((tr: any, idx: number) => {
+                  const isCurrent = activeRoute && String(activeRoute.id) === String(tr.id);
+                  const s12 = formatTimeTo12Hour(tr.start_trip_time) || tr.start_trip_time || '08:00 AM';
+                  const e12 = formatTimeTo12Hour(tr.end_trip_time) || tr.end_trip_time || '06:00 PM';
+                  return (
+                    <button
+                      key={tr.id}
+                      type="button"
+                      onClick={() => selectTrip(tr)}
+                      className={`px-2.5 py-1 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs ${
+                        isCurrent
+                          ? 'bg-[#E60012] text-white shadow-xs font-black'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                      title={`Switch to Trip #${idx + 1} (${s12} to ${e12})`}
+                    >
+                      <span>Trip #{idx + 1}</span>
+                      <span className={`font-mono text-[10px] ${isCurrent ? 'text-white/90' : 'text-slate-500'}`}>({s12} → {e12})</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {isAdmin && (
@@ -1070,11 +1221,14 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
                 </span>
               </div>
 
-              {/* 6. Date */}
+              {/* 6. Date & Loading Timings */}
               <div className="pt-2 sm:pt-0 sm:pl-3 first:pl-0 first:pt-0">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Date</span>
-                <span className="font-mono font-bold text-slate-800 text-xs block truncate mt-1">
+                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">Date & Timings</span>
+                <span className="font-mono font-black text-slate-900 text-xs block truncate mt-1">
                   {activeRoute?.trip_date ? formatToDMY(activeRoute.trip_date) : (fromDate ? formatToDMY(fromDate) : '-')}
+                </span>
+                <span className="font-mono font-bold text-emerald-700 text-[10px] block truncate mt-0.5" title={`Loading: ${activeRoute?.start_trip_time || fromTime} | Unloading: ${activeRoute?.end_trip_time || toTime}`}>
+                  {activeRoute?.start_trip_time ? `${formatTimeTo12Hour(activeRoute.start_trip_time)} → ${formatTimeTo12Hour(activeRoute.end_trip_time)}` : (fromTime && toTime ? `${fromTime} → ${toTime}` : '-')}
                 </span>
               </div>
 
@@ -1330,18 +1484,18 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
               </ErrorBoundary>
 
               {/* Blank Map Notification Banner when no route is allotted on the selected date */}
-              {!activeRoute && !vehicle?.imei_number && (
-                <div className="absolute inset-0 bg-slate-900/10 backdrop-blur-[2px] rounded-2xl flex flex-col items-center justify-center p-6 text-center pointer-events-none">
+              {!activeRoute && (
+                <div className="absolute inset-0 bg-slate-900/15 backdrop-blur-[2px] rounded-2xl flex flex-col items-center justify-center p-6 text-center pointer-events-none z-10">
                   <div className="bg-white/95 backdrop-blur-md rounded-2xl shadow-xl border border-slate-200/90 p-6 max-w-md space-y-3 pointer-events-auto">
-                    <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center mx-auto border border-slate-200">
-                      <Calendar className="w-6 h-6 text-slate-600" />
+                    <div className="w-12 h-12 rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto border border-amber-200">
+                      <AlertCircle className="w-6 h-6 text-amber-600" />
                     </div>
                     <div>
                       <h4 className="text-sm font-black text-slate-900">
-                        No Route Allotted on {effectiveDate ? formatToDMY(effectiveDate) : 'this Date'}
+                        No Trip Found on {effectiveDate ? formatToDMY(effectiveDate) : 'this Date'} {fromTime ? `(${fromTime})` : ''}
                       </h4>
                       <p className="text-xs text-slate-500 mt-1">
-                        No route has been allotted to this vehicle on this date. Please select another date.
+                        Is date aur time par is vehicle ka koi trip record nahi mila. Kripya valid date ya time select karein.
                       </p>
                     </div>
                     {allTrips.length > 0 && (
@@ -1352,7 +1506,7 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
                             key={d}
                             type="button"
                             onClick={() => handleDateChange(d)}
-                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-mono text-[11px] font-bold transition cursor-pointer"
+                            className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-[#E60012] hover:text-white text-slate-700 font-mono text-[11px] font-bold transition cursor-pointer"
                           >
                             {formatToDMY(d)}
                           </button>

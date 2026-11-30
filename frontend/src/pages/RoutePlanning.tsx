@@ -797,10 +797,10 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
             headerRowIdx = r;
             rowVals.forEach((v, cIdx) => {
               if (colIdxVehicle === -1 && (v === 'truck' || v === 'vehicle' || v === 'truckno' || v === 'vehicleno' || v === 'trucknumber' || v === 'vehiclenumber' || v === 'registrationno' || v === 'regno' || v.includes('truck') || v.includes('vehicle') || v.includes('gadi'))) colIdxVehicle = cIdx;
-              if (colIdxLoadingDate === -1 && (v === 'startdate' || v === 'loadingdate' || v === 'dateofloading' || v === 'fromdate' || v === 'tripdate' || (v.includes('start') && v.includes('date')) || (v.includes('loading') && v.includes('date')))) colIdxLoadingDate = cIdx;
-              if (colIdxUnloadingDate === -1 && (v === 'enddate' || v === 'unloadingdate' || v === 'dateofunloading' || v === 'todate' || v === 'endtripdate' || (v.includes('end') && v.includes('date')) || (v.includes('unloading') && v.includes('date')))) colIdxUnloadingDate = cIdx;
-              if (colIdxLoadingTime === -1 && (v === 'starttime' || v === 'loadingtime' || v === 'fromtime' || v === 'dispatchtime' || (v.includes('start') && v.includes('time')) || (v.includes('loading') && v.includes('time')))) colIdxLoadingTime = cIdx;
-              if (colIdxUnloadingTime === -1 && (v === 'endtime' || v === 'unloadingtime' || v === 'totime' || v === 'arrivaltime' || (v.includes('end') && v.includes('time')) || (v.includes('unloading') && v.includes('time')))) colIdxUnloadingTime = cIdx;
+              if (colIdxLoadingDate === -1 && (v === 'startdate' || v === 'loadingdate' || v === 'dateofloading' || v === 'fromdate' || v === 'tripdate' || (v.includes('start') && v.includes('date')) || (v.includes('loading') && (v.includes('date') || !v.includes('time'))))) colIdxLoadingDate = cIdx;
+              if (colIdxUnloadingDate === -1 && (v === 'enddate' || v === 'unloadingdate' || v === 'dateofunloading' || v === 'todate' || v === 'endtripdate' || (v.includes('end') && v.includes('date')) || (v.includes('unloading') && (v.includes('date') || !v.includes('time'))))) colIdxUnloadingDate = cIdx;
+              if (colIdxLoadingTime === -1 && (v === 'starttime' || v === 'loadingtime' || v === 'loading' || v === 'fromtime' || v === 'dispatchtime' || (v.includes('start') && v.includes('time')) || (v.includes('loading') && v.includes('time')))) colIdxLoadingTime = cIdx;
+              if (colIdxUnloadingTime === -1 && (v === 'endtime' || v === 'unloadingtime' || v === 'unloading' || v === 'totime' || v === 'arrivaltime' || (v.includes('end') && v.includes('time')) || (v.includes('unloading') && v.includes('time')))) colIdxUnloadingTime = cIdx;
               if (colIdxStoppage === -1 && (v.includes('stop') || v.includes('halt'))) colIdxStoppage = cIdx;
               if (colIdxDistance === -1 && (v === 'tripdistance' || v === 'distance' || v === 'totalkm' || v === 'km' || v === 'kilo' || v === 'kilometer' || v === 'kilometers')) colIdxDistance = cIdx;
               if (colIdxDuration === -1 && (v === 'tripduration' || v.includes('duration') || v.includes('traveltime') || v.includes('totaltime') || v.includes('hour') || v.includes('timehours'))) {
@@ -853,11 +853,11 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
 
           // 3. Loading / Start Time
           let rawColC = gRow[colIdxLoadingTime] !== undefined && String(gRow[colIdxLoadingTime]).trim() !== '' ? (gRowRaw[colIdxLoadingTime] !== undefined ? gRowRaw[colIdxLoadingTime] : gRow[colIdxLoadingTime]) : undefined;
-          if (rawColC === undefined) rawColC = findExcelProp(objRow, ['starttime', 'loadingtime', 'dispatchtime', 'fromtime', 'time']);
+          if (rawColC === undefined) rawColC = findExcelProp(objRow, ['loadingtime', 'loading', 'starttime', 'dispatchtime', 'fromtime', 'time']);
 
           // 4. Unloading / End Time
           let rawColD = gRow[colIdxUnloadingTime] !== undefined && String(gRow[colIdxUnloadingTime]).trim() !== '' ? (gRowRaw[colIdxUnloadingTime] !== undefined ? gRowRaw[colIdxUnloadingTime] : gRow[colIdxUnloadingTime]) : undefined;
-          if (rawColD === undefined) rawColD = findExcelProp(objRow, ['endtime', 'unloadingtime', 'arrivaltime', 'totime']);
+          if (rawColD === undefined) rawColD = findExcelProp(objRow, ['unloadingtime', 'unloading', 'endtime', 'arrivaltime', 'totime']);
 
           // 5. Stoppage
           let rawColE = gRow[colIdxStoppage] !== undefined && String(gRow[colIdxStoppage]).trim() !== '' ? (gRowRaw[colIdxStoppage] !== undefined ? gRowRaw[colIdxStoppage] : gRow[colIdxStoppage]) : undefined;

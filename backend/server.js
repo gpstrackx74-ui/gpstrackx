@@ -2509,10 +2509,10 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
   for (let idx = 0; idx < trips.length; idx++) {
     const t = trips[idx];
     const rowNum = idx + 1;
-    const rawSD = t.start_date || t.startDate || t.loading_date || t.trip_date || t.date || '';
-    const rawED = t.end_date || t.endDate || t.unloading_date || t.end_trip_date || rawSD;
-    const rawST = t.start_time || t.startTime || t.start_trip_time || t.loading_time || '08:00';
-    const rawET = t.end_time || t.endTime || t.end_trip_time || t.unloading_time || '18:00';
+    const rawSD = t.start_date || t.startDate || t.loading_date || t.loadingDate || t.date_of_loading || t.dateOfLoading || t.trip_date || t.tripDate || t.from_date || t.date || '';
+    const rawED = t.end_date || t.endDate || t.unloading_date || t.unloadingDate || t.date_of_unloading || t.dateOfUnloading || t.end_trip_date || t.to_date || rawSD;
+    const rawST = t.loading_time || t.loadingTime || t.loading || t.start_time || t.startTime || t.start_trip_time || t.startTripTime || t.dispatch_time || t.from_time || t.time || '08:00';
+    const rawET = t.unloading_time || t.unloadingTime || t.unloading || t.end_time || t.endTime || t.end_trip_time || t.endTripTime || t.arrival_time || t.to_time || '18:00';
 
     const currentInterval = parseInterval(rawSD, rawED, rawST, rawET);
     const sD = currentInterval.sDate;
