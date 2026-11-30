@@ -77,6 +77,27 @@ function timeToMinutes(timeStr?: string | null): number | null {
   return h * 60 + m;
 }
 
+function getExactTimestamp(dateStr?: string | null, timeStr?: string | null, isEnd: boolean = false): number | null {
+  const ymd = normalizeToYMD(dateStr);
+  if (!ymd) return null;
+  const parts = ymd.split('-');
+  if (parts.length !== 3) return null;
+  const year = parseInt(parts[0], 10);
+  const month = parseInt(parts[1], 10) - 1;
+  const day = parseInt(parts[2], 10);
+  if (isNaN(year) || isNaN(month) || isNaN(day)) return null;
+
+  let minutes = timeToMinutes(timeStr);
+  if (minutes == null) {
+    minutes = isEnd ? 1439 : 0;
+  }
+  const hours = Math.floor(minutes / 60);
+  const mins = minutes % 60;
+  const secs = isEnd ? 59 : 0;
+
+  return new Date(year, month, day, hours, mins, secs).getTime();
+}
+
 interface DashboardProps {
   onNavigateTab: (tab: string) => void;
   onViewVehicle: (vehicleId: number, trip?: any, source?: 'assigned-vehicle' | 'trip-history') => void;
@@ -116,14 +137,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
   const [loadingHistory, setLoadingHistory] = useState<boolean>(false);
   const [userVehicleTrips, setUserVehicleTrips] = useState<any[]>([]);
 
-  // Dedicated Vehicle & Date/Time Filter States for User Dashboard
+  // Dedicated Vehicle & Date/Time Filter States for User Dashboard (Blank by default as requested!)
   const [filterVehicleId, setFilterVehicleId] = useState<number | null>(null);
   const [filterVehicleTrips, setFilterVehicleTrips] = useState<any[]>([]);
-  const [filterStartDate, setFilterStartDate] = useState(() => new Date().toISOString().split('T')[0]);
-  const [filterStartTime, setFilterStartTime] = useState('12:00 AM');
-  const [filterEndDate, setFilterEndDate] = useState(() => new Date().toISOString().split('T')[0]);
-  const [filterEndTime, setFilterEndTime] = useState('11:59 PM');
-  const [selectedFilterTripId, setSelectedFilterTripId] = useState<number | null>(null);
+  const [filterStartDate, setFilterStartDate] = useState<string>('');
+  const [filterStartTime, setFilterStartTime] = useState<string>('');
+  const [filterEndDate, setFilterEndDate] = useState<string>('');
+  const [filterEndTime, setFilterEndTime] = useState<string>('');
 
   useEffect(() => {
     if (vehicles.length > 0) {
@@ -140,62 +160,34 @@ export const Dashboard: React.FC<DashboardProps> = ({
     if (filterVehicleId) {
       api.getVehicleTrips(filterVehicleId)
         .then((trips) => {
-          const list = trips || [];
-          setFilterVehicleTrips(list);
-          if (list.length > 0) {
-            const latestTrip = list[0];
-            const d = normalizeToYMD(latestTrip.trip_date || (latestTrip.created_at ? latestTrip.created_at.split('T')[0] : ''));
-            if (d) {
-              setFilterStartDate(d);
-              setFilterEndDate(d);
-            }
-            if (latestTrip.start_trip_time) {
-              setFilterStartTime(latestTrip.start_trip_time);
-            }
-            if (latestTrip.end_trip_time) {
-              setFilterEndTime(latestTrip.end_trip_time);
-            }
-            setSelectedFilterTripId(latestTrip.id);
-          }
+          setFilterVehicleTrips(trips || []);
         })
         .catch(() => setFilterVehicleTrips([]));
+    } else {
+      setFilterVehicleTrips([]);
     }
   }, [filterVehicleId]);
 
-  // Filter matching trips based on vehicle, date range and time range
+  const isFilterApplied = Boolean(filterStartDate && filterEndDate);
+
+  // Filter matching trips based on vehicle, date range and time range (all trips in interval!)
   const matchingFilterTrips = useMemo(() => {
-    if (!filterVehicleTrips || filterVehicleTrips.length === 0) return [];
-    const sDate = normalizeToYMD(filterStartDate);
-    const eDate = normalizeToYMD(filterEndDate) || sDate;
-    const filterStartMin = timeToMinutes(filterStartTime);
-    const filterEndMin = timeToMinutes(filterEndTime);
+    if (!isFilterApplied || !filterVehicleTrips || filterVehicleTrips.length === 0) return [];
+    const filterStartMs = getExactTimestamp(filterStartDate, filterStartTime, false);
+    const filterEndMs = getExactTimestamp(filterEndDate, filterEndTime, true);
+    if (filterStartMs == null || filterEndMs == null) return [];
 
     return filterVehicleTrips.filter((trip: any) => {
-      const tripSD = normalizeToYMD(trip.trip_date || (trip.created_at ? trip.created_at.split('T')[0] : ''));
-      const tripED = normalizeToYMD(trip.end_trip_date || trip.trip_date || tripSD);
-
-      // Date check
-      if (sDate && tripED && tripED < sDate) return false;
-      if (eDate && tripSD && tripSD > eDate) return false;
-
-      // Time check (when dates match and specific times are given)
-      if (sDate === eDate && tripSD === tripED && filterStartMin != null && filterEndMin != null) {
-        if (filterStartMin === 0 && filterEndMin >= 1439) return true;
-        const tripSMin = timeToMinutes(trip.start_trip_time);
-        const tripEMin = timeToMinutes(trip.end_trip_time);
-        if (tripSMin != null && tripEMin != null) {
-          if (tripEMin < filterStartMin || tripSMin > filterEndMin) return false;
-        }
-      }
-
-      return true;
+      const tripStartMs = getExactTimestamp(trip.trip_date, trip.start_trip_time, false);
+      const tripEndMs = getExactTimestamp(trip.end_trip_date || trip.trip_date, trip.end_trip_time, true);
+      if (tripStartMs == null || tripEndMs == null) return false;
+      return tripStartMs <= filterEndMs && tripEndMs >= filterStartMs;
+    }).sort((a: any, b: any) => {
+      const aStart = getExactTimestamp(a.trip_date, a.start_trip_time, false) ?? 0;
+      const bStart = getExactTimestamp(b.trip_date, b.start_trip_time, false) ?? 0;
+      return aStart - bStart;
     });
-  }, [filterVehicleTrips, filterStartDate, filterEndDate, filterStartTime, filterEndTime]);
-
-  const currentMatchingTrip = useMemo(() => {
-    if (matchingFilterTrips.length === 0) return null;
-    return matchingFilterTrips.find(t => t.id === selectedFilterTripId) || matchingFilterTrips[0];
-  }, [matchingFilterTrips, selectedFilterTripId]);
+  }, [isFilterApplied, filterVehicleTrips, filterStartDate, filterStartTime, filterEndDate, filterEndTime]);
 
   const selectedFilterVehicle = useMemo(() => {
     return vehicles.find(v => v.id === filterVehicleId) || vehicles[0] || null;
@@ -660,243 +652,6 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </div>
         )}
 
-        {/* Date, Time & Vehicle Filter Bar (Requested by user below Assigned Vehicle / Trip History tabs) */}
-        {isUserMode && vehicles.length > 0 && (
-          <div className="px-4 sm:px-6 py-4 bg-slate-50/70 border-b border-slate-200/80 space-y-3">
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              {/* Left: Vehicle Selector Dropdown */}
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-black text-slate-700 whitespace-nowrap flex items-center gap-1.5">
-                  <Truck className="w-3.5 h-3.5 text-slate-600" />
-                  <span>Select Vehicle:</span>
-                </span>
-                <SearchableSelect
-                  options={vehicles.map(v => ({
-                    value: v.id,
-                    label: v.registration_no
-                  }))}
-                  value={filterVehicleId || (vehicles[0]?.id ?? '')}
-                  onChange={(val) => {
-                    const targetId = Number(val);
-                    setFilterVehicleId(targetId);
-                  }}
-                  placeholder="Select vehicle..."
-                  searchPlaceholder="Search vehicle number..."
-                  className="w-48 sm:w-56"
-                  buttonClassName="py-1.5 px-3 text-xs font-mono font-bold bg-white border-slate-300 shadow-2xs"
-                />
-              </div>
-
-              {/* Right: From Date/Time, To Date/Time & Presets */}
-              <div className="flex flex-wrap items-center gap-2">
-                {/* Start Date & Time */}
-                <div className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-2xs text-xs">
-                  <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">Start:</span>
-                  <input
-                    type="date"
-                    value={filterStartDate}
-                    onChange={(e) => setFilterStartDate(e.target.value)}
-                    className="bg-transparent font-mono text-slate-800 focus:outline-none text-xs cursor-pointer"
-                    title="Start Date"
-                  />
-                  <span className="text-slate-300">|</span>
-                  <input
-                    type="text"
-                    value={filterStartTime}
-                    onChange={(e) => setFilterStartTime(e.target.value)}
-                    placeholder="12:00 AM"
-                    className="w-20 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
-                    title="Start / Loading Time"
-                  />
-                </div>
-
-                {/* End Date & Time */}
-                <div className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-2xs text-xs">
-                  <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">End:</span>
-                  <input
-                    type="date"
-                    value={filterEndDate}
-                    onChange={(e) => setFilterEndDate(e.target.value)}
-                    className="bg-transparent font-mono text-slate-800 focus:outline-none text-xs cursor-pointer"
-                    title="End Date"
-                  />
-                  <span className="text-slate-300">|</span>
-                  <input
-                    type="text"
-                    value={filterEndTime}
-                    onChange={(e) => setFilterEndTime(e.target.value)}
-                    placeholder="11:59 PM"
-                    className="w-20 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
-                    title="End / Unloading Time"
-                  />
-                </div>
-
-                {/* Quick Presets */}
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const todayStr = new Date().toISOString().split('T')[0];
-                      setFilterStartDate(todayStr);
-                      setFilterEndDate(todayStr);
-                      setFilterStartTime('12:00 AM');
-                      setFilterEndTime('11:59 PM');
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
-                  >
-                    Today
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const now = new Date();
-                      const pastDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
-                      const todayStr = now.toISOString().split('T')[0];
-                      setFilterStartDate(pastDate);
-                      setFilterEndDate(todayStr);
-                      setFilterStartTime('12:00 AM');
-                      setFilterEndTime('11:59 PM');
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
-                  >
-                    7 Days
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (filterVehicleTrips.length > 0) {
-                        const latest = filterVehicleTrips[0];
-                        const d = normalizeToYMD(latest.trip_date || (latest.created_at ? latest.created_at.split('T')[0] : ''));
-                        if (d) {
-                          setFilterStartDate(d);
-                          setFilterEndDate(d);
-                        }
-                        setFilterStartTime(latest.start_trip_time || '12:00 AM');
-                        setFilterEndTime(latest.end_trip_time || '11:59 PM');
-                        setSelectedFilterTripId(latest.id);
-                      }
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
-                  >
-                    Latest Trip
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Filter Result: Matching Trip Card OR No Trip Card */}
-            {currentMatchingTrip ? (
-              <div className="p-3.5 sm:p-4 rounded-2xl bg-white border border-slate-200/90 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div className="space-y-1.5 flex-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-black text-slate-900 font-mono text-sm tracking-tight">
-                      {selectedFilterVehicle?.registration_no}
-                    </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      {currentMatchingTrip.is_active ? '● Active Trip' : 'Completed Trip'}
-                    </span>
-                    {matchingFilterTrips.length > 1 && (
-                      <div className="flex items-center gap-1 ml-1">
-                        {matchingFilterTrips.map((t, idx) => (
-                          <button
-                            key={t.id || idx}
-                            type="button"
-                            onClick={() => setSelectedFilterTripId(t.id)}
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono transition cursor-pointer ${
-                              t.id === currentMatchingTrip.id
-                                ? 'bg-red-600 text-white shadow-2xs'
-                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                            }`}
-                          >
-                            Trip #{idx + 1} ({t.start_trip_time || '08:00 AM'})
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <p className="font-extrabold text-xs text-slate-800 truncate">
-                    {currentMatchingTrip.route_name || `${currentMatchingTrip.start_location_name} → ${currentMatchingTrip.end_location_name}`}
-                  </p>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
-                    <span className="flex items-center gap-1">
-                      <Calendar className="w-3 h-3 text-slate-400" />
-                      <span>Loading:</span>
-                      <strong className="text-slate-700">{formatToDMY(currentMatchingTrip.trip_date)} ({currentMatchingTrip.start_trip_time || '08:00 AM'})</strong>
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <Calendar className="w-3 h-3 text-slate-400" />
-                      <span>Unloading:</span>
-                      <strong className="text-slate-700">{formatToDMY(currentMatchingTrip.end_trip_date || currentMatchingTrip.trip_date)} ({currentMatchingTrip.end_trip_time || '06:00 PM'})</strong>
-                    </span>
-                    <span>Distance: <strong className="text-slate-700">{currentMatchingTrip.total_distance_km || 0} KM</strong></span>
-                    <span>Duration: <strong className="text-slate-700">{currentMatchingTrip.estimated_travel_time_min ? `${Math.floor(currentMatchingTrip.estimated_travel_time_min / 60)}h ${currentMatchingTrip.estimated_travel_time_min % 60}m` : (currentMatchingTrip.duration_text || '-')}</strong></span>
-                  </div>
-                </div>
-
-                {/* Action Buttons */}
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (selectedFilterVehicle) {
-                        onViewVehicle(selectedFilterVehicle.id, currentMatchingTrip, 'trip-history');
-                      }
-                    }}
-                    className="px-4 py-2 rounded-xl bg-[#E60012] hover:bg-red-700 text-white text-xs font-black transition flex items-center gap-1.5 shadow-xs cursor-pointer"
-                  >
-                    <MapPin className="w-3.5 h-3.5 text-white" />
-                    <span>Map View</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (selectedFilterVehicle) {
-                        handleOpenHistoryModal(selectedFilterVehicle);
-                      }
-                    }}
-                    className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <History className="w-3.5 h-3.5 text-slate-500" />
-                    <span>History</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div className="flex items-center gap-2.5 text-amber-900">
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <div>
-                    <span className="font-bold">No trip found for {selectedFilterVehicle?.registration_no || 'selected vehicle'}</span> on {filterStartDate ? formatToDMY(filterStartDate) : 'selected date'} {filterStartTime !== '12:00 AM' ? `(${filterStartTime} - ${filterEndTime})` : ''}.
-                    <p className="text-[11px] text-amber-700 mt-0.5">No recorded journey was scheduled in this time slot.</p>
-                  </div>
-                </div>
-                {filterVehicleTrips.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const latest = filterVehicleTrips[0];
-                      const d = normalizeToYMD(latest.trip_date || (latest.created_at ? latest.created_at.split('T')[0] : ''));
-                      if (d) {
-                        setFilterStartDate(d);
-                        setFilterEndDate(d);
-                      }
-                      setFilterStartTime(latest.start_trip_time || '12:00 AM');
-                      setFilterEndTime(latest.end_trip_time || '11:59 PM');
-                      setSelectedFilterTripId(latest.id);
-                    }}
-                    className="shrink-0 px-3 py-1 bg-amber-200/80 hover:bg-amber-300 text-amber-900 rounded-lg font-bold text-xs transition cursor-pointer"
-                  >
-                    Show Latest Recorded Trip ({formatToDMY(filterVehicleTrips[0]?.trip_date)})
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-
         {/* Section 2: Fleet Vehicles Section (Visible for Admin OR when user is on 'vehicle' tab) */}
         {(!isUserMode || userActiveTab === 'vehicle') && (
           <>
@@ -1080,9 +835,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                 type="button"
                                 onClick={() => {
                                   if (isUserMode) {
-                                    api.getVehicleTrips(v.id)
-                                      .then(trips => setUserVehicleTrips(trips || []))
-                                      .catch(() => {});
+                                    setFilterVehicleId(v.id);
                                     setUserActiveTab('history');
                                   } else {
                                     handleOpenHistoryModal(v);
@@ -1118,173 +871,324 @@ export const Dashboard: React.FC<DashboardProps> = ({
           </>
         )}
 
-        {/* Date-Wise Vehicle Journey Logs & Trip History Section (For Regular User View & Admin Live User View) */}
+        {/* Date-Wise Vehicle Journey Logs & Trip History Section (Accurate Date-Time & Vehicle Filter) */}
         {isUserMode && userActiveTab === 'history' && (
-          <div>
-            <div className="p-5 sm:p-6 space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-slate-900 text-white flex items-center justify-center font-bold">
-                    <History className="w-4 h-4 text-white" />
-                  </div>
-                  <div>
-                    <h3 className="font-extrabold text-sm text-slate-900">
-                      Vehicle Journey Logs & Date-Wise Trip History
-                    </h3>
-                    <p className="text-xs text-slate-400 font-medium">
-                      {vehicles.length > 0 ? `${(vehicles.find(v => v.id === userVehicleTrips[0]?.vehicle_id) || vehicles[0]).registration_no} • ${userVehicleTrips.length} Total Trips Recorded` : 'No vehicle assigned to this account'}
-                    </p>
-                  </div>
+          <div className="p-4 sm:p-6 space-y-4">
+            {/* Filter Bar */}
+            <div className="p-4 bg-slate-50/80 rounded-2xl border border-slate-200/90 space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                {/* Vehicle Selector (Only Vehicle Registration Number, No Axle Type) */}
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-black text-slate-700 whitespace-nowrap flex items-center gap-1.5">
+                    <Truck className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Select Vehicle:</span>
+                  </span>
+                  <SearchableSelect
+                    options={vehicles.map(v => ({
+                      value: v.id,
+                      label: v.registration_no
+                    }))}
+                    value={filterVehicleId || (vehicles[0]?.id ?? '')}
+                    onChange={(val) => {
+                      const targetId = Number(val);
+                      setFilterVehicleId(targetId);
+                    }}
+                    placeholder="Select vehicle..."
+                    searchPlaceholder="Search vehicle number..."
+                    className="w-48 sm:w-56"
+                    buttonClassName="py-1.5 px-3 text-xs font-mono font-bold bg-white border-slate-300 shadow-2xs"
+                  />
                 </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  {vehicles.length > 1 && (
-                    <SearchableSelect
-                      options={vehicles.map((v) => ({
-                        value: v.id,
-                        label: v.registration_no,
-                        subLabel: v.name_model,
-                        badge: v.vehicle_type
-                      }))}
-                      value={userVehicleTrips[0]?.vehicle_id || vehicles[0].id}
-                      onChange={(val) => {
-                        const targetId = Number(val);
-                        api.getVehicleTrips(targetId)
-                          .then(trips => setUserVehicleTrips(trips || []))
-                          .catch(() => {});
-                      }}
-                      placeholder="Select vehicle..."
-                      searchPlaceholder="Search vehicle..."
-                      className="w-48 sm:w-60"
-                      buttonClassName="py-1 px-2.5 text-xs font-mono font-bold"
+
+                {/* Date & Time Inputs and Presets */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* Start Date & Time */}
+                  <div className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-2xs text-xs">
+                    <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">Start:</span>
+                    <input
+                      type="date"
+                      value={filterStartDate}
+                      onChange={(e) => setFilterStartDate(e.target.value)}
+                      className="bg-transparent font-mono text-slate-800 focus:outline-none text-xs cursor-pointer"
+                      title="Start Date"
                     />
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setUserActiveTab('vehicle')}
-                    className="px-3 py-1 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
-                    title="Switch to My Assigned Vehicle"
-                  >
-                    <Truck className="w-3.5 h-3.5 text-slate-500" />
-                    <span>View Assigned Vehicle</span>
-                  </button>
-                  {vehicles.length > 0 && (
+                    <span className="text-slate-300">|</span>
+                    <input
+                      type="text"
+                      value={filterStartTime}
+                      onChange={(e) => setFilterStartTime(e.target.value)}
+                      placeholder="00:00"
+                      className="w-16 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
+                      title="Start / Loading Time (e.g. 02:27 or 02:27 AM)"
+                    />
+                  </div>
+
+                  {/* End Date & Time */}
+                  <div className="flex items-center gap-1.5 bg-white px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-2xs text-xs">
+                    <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">End:</span>
+                    <input
+                      type="date"
+                      value={filterEndDate}
+                      onChange={(e) => setFilterEndDate(e.target.value)}
+                      className="bg-transparent font-mono text-slate-800 focus:outline-none text-xs cursor-pointer"
+                      title="End Date"
+                    />
+                    <span className="text-slate-300">|</span>
+                    <input
+                      type="text"
+                      value={filterEndTime}
+                      onChange={(e) => setFilterEndTime(e.target.value)}
+                      placeholder="23:59"
+                      className="w-16 bg-transparent font-mono text-slate-800 focus:outline-none text-xs"
+                      title="End / Unloading Time (e.g. 05:29 or 05:29 AM)"
+                    />
+                  </div>
+
+                  {/* Presets */}
+                  <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      onClick={() => handleOpenHistoryModal(vehicles[0])}
-                      className="px-3 py-1 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-xs"
+                      onClick={() => {
+                        const todayStr = new Date().toISOString().split('T')[0];
+                        setFilterStartDate(todayStr);
+                        setFilterEndDate(todayStr);
+                        setFilterStartTime('00:00');
+                        setFilterEndTime('23:59');
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
                     >
-                      <Calendar className="w-3.5 h-3.5 text-slate-300" />
-                      <span>Full Modal</span>
+                      Today
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const now = new Date();
+                        const pastDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+                        const todayStr = now.toISOString().split('T')[0];
+                        setFilterStartDate(pastDate);
+                        setFilterEndDate(todayStr);
+                        setFilterStartTime('00:00');
+                        setFilterEndTime('23:59');
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 shadow-2xs transition cursor-pointer"
+                    >
+                      7 Days
+                    </button>
+                    {isFilterApplied && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFilterStartDate('');
+                          setFilterStartTime('');
+                          setFilterEndDate('');
+                          setFilterEndTime('');
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-slate-200 hover:bg-slate-300 text-slate-700 transition cursor-pointer"
+                        title="Clear filter and keep blank"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Results Section */}
+            {!isFilterApplied ? (
+              /* By Default Blank State as requested */
+              <div className="py-14 px-4 text-center bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col items-center justify-center">
+                <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mb-3">
+                  <History className="w-6 h-6 text-slate-500" />
+                </div>
+                <h4 className="font-extrabold text-sm text-slate-800">Trip History Search</h4>
+                <p className="text-xs text-slate-500 max-w-md mt-1">
+                  Please select vehicle, Start Date & Time, and End Date & Time above to view trip history logs.
+                </p>
+                <div className="flex items-center gap-2 mt-4">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const todayStr = new Date().toISOString().split('T')[0];
+                      setFilterStartDate(todayStr);
+                      setFilterEndDate(todayStr);
+                      setFilterStartTime('00:00');
+                      setFilterEndTime('23:59');
+                    }}
+                    className="px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition shadow-xs cursor-pointer"
+                  >
+                    View Today's Trips
+                  </button>
+                  {filterVehicleTrips.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const latest = filterVehicleTrips[0];
+                        const d = normalizeToYMD(latest.trip_date || (latest.created_at ? latest.created_at.split('T')[0] : ''));
+                        if (d) {
+                          setFilterStartDate(d);
+                          setFilterEndDate(d);
+                          setFilterStartTime(latest.start_trip_time || '00:00');
+                          setFilterEndTime(latest.end_trip_time || '23:59');
+                        }
+                      }}
+                      className="px-3.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+                    >
+                      View Latest Recorded Trip ({formatToDMY(filterVehicleTrips[0]?.trip_date)})
                     </button>
                   )}
                 </div>
               </div>
+            ) : matchingFilterTrips.length > 0 ? (
+              /* When matches found: Show list of ALL matching trips */
+              <div className="space-y-3">
+                <div className="flex items-center justify-between px-1">
+                  <div className="flex items-center gap-2 text-xs font-black text-slate-800">
+                    <Calendar className="w-3.5 h-3.5 text-[#E60012]" />
+                    <span>
+                      {matchingFilterTrips.length} Trip{matchingFilterTrips.length > 1 ? 's' : ''} Found for {selectedFilterVehicle?.registration_no}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500 font-bold bg-slate-100 px-2 py-0.5 rounded-full">
+                      {formatToDMY(filterStartDate)} {filterStartTime ? `(${filterStartTime})` : ''} → {formatToDMY(filterEndDate)} {filterEndTime ? `(${filterEndTime})` : ''}
+                    </span>
+                  </div>
+                  {selectedFilterVehicle && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenHistoryModal(selectedFilterVehicle)}
+                      className="text-xs font-bold text-slate-600 hover:text-slate-900 transition flex items-center gap-1 cursor-pointer"
+                    >
+                      <History className="w-3.5 h-3.5 text-slate-500" />
+                      <span>Full History Modal</span>
+                    </button>
+                  )}
+                </div>
 
-              {vehicles.length === 0 ? (
-                <div className="py-12 text-center text-slate-400 text-xs">
-                  No vehicle or recorded journeys found for this user account.
-                </div>
-              ) : userVehicleTrips.length === 0 ? (
-                <div className="py-8 text-center text-slate-400 text-xs">
-                  No recorded trips found for {vehicles[0].registration_no} yet.
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {Object.entries(userTripsByDate).map(([dateStr, dateTrips]) => (
-                    <div key={dateStr} className="space-y-2">
-                      <div className="flex items-center gap-2 text-xs font-black text-slate-700 px-1">
-                        <Calendar className="w-3.5 h-3.5 text-[#E60012]" />
-                        <span>{dateStr}</span>
-                        <span className="text-[10px] font-mono text-slate-400 font-bold bg-slate-100 px-2 py-0.5 rounded-full">
-                          {dateTrips.length} {dateTrips.length === 1 ? 'Trip' : 'Trips'}
-                        </span>
+                <div className="flex flex-col gap-3">
+                  {matchingFilterTrips.map((trip: any, idx: number) => {
+                    const isActive = trip.is_active === 1 || trip.is_active === true;
+                    return (
+                      <div
+                        key={trip.id || idx}
+                        className={`p-4 sm:p-5 rounded-2xl bg-white border transition-all ${
+                          isActive
+                            ? 'border-emerald-300 shadow-xs'
+                            : 'border-slate-200 shadow-2xs hover:border-slate-300'
+                        } flex flex-col md:flex-row md:items-center justify-between gap-4`}
+                      >
+                        <div className="space-y-1.5 flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-black text-slate-900 font-mono text-sm tracking-tight">
+                              {selectedFilterVehicle?.registration_no}
+                            </span>
+                            <span className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold ${
+                              isActive
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border border-slate-200'
+                            }`}>
+                              {isActive ? '● Active Trip' : 'Completed Trip'}
+                            </span>
+                            <span className="text-[10px] font-mono font-bold bg-slate-100 text-slate-500 px-2 py-0.5 rounded-md">
+                              Trip #{idx + 1}
+                            </span>
+                          </div>
+
+                          <p className="font-extrabold text-sm text-slate-900 truncate">
+                            {trip.route_name || `${trip.start_location_name} → ${trip.end_location_name}`}
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-500">
+                            <span className="flex items-center gap-1.5">
+                              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                              <span>Loading:</span>
+                              <strong className="text-slate-800">{formatToDMY(trip.trip_date)} ({trip.start_trip_time || '08:00 AM'})</strong>
+                            </span>
+                            <span className="flex items-center gap-1.5">
+                              <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                              <span>Unloading:</span>
+                              <strong className="text-slate-800">{formatToDMY(trip.end_trip_date || trip.trip_date)} ({trip.end_trip_time || '06:00 PM'})</strong>
+                            </span>
+                            <span>Distance: <strong className="text-slate-800">{trip.total_distance_km || 0} KM</strong></span>
+                            <span>Duration: <strong className="text-slate-800">{trip.estimated_travel_time_min ? `${Math.floor(trip.estimated_travel_time_min / 60)}h ${trip.estimated_travel_time_min % 60}m` : (trip.duration_text || '-')}</strong></span>
+                            <span>Stoppages: <strong className="text-slate-800">{trip.sql_stoppages_count || trip.stoppages_count || 0} Stops</strong></span>
+                          </div>
+                        </div>
+
+                        {/* Action Buttons */}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectedFilterVehicle) {
+                                onViewVehicle(selectedFilterVehicle.id, trip, 'trip-history');
+                              }
+                            }}
+                            className="px-4 py-2 rounded-xl bg-[#E60012] hover:bg-red-700 text-white text-xs font-black transition flex items-center gap-1.5 shadow-xs cursor-pointer"
+                          >
+                            <MapPin className="w-3.5 h-3.5 text-white" />
+                            <span>Map View</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (selectedFilterVehicle) {
+                                handleOpenHistoryModal(selectedFilterVehicle);
+                              }
+                            }}
+                            className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <History className="w-3.5 h-3.5 text-slate-500" />
+                            <span>History</span>
+                          </button>
+                        </div>
                       </div>
-
-                      <div className="flex flex-col gap-2">
-                        {dateTrips.map((trip: any, idx: number) => {
-                          const isActive = trip.is_active === 1 || trip.is_active === true;
-                          return (
-                            <div
-                              key={trip.id || idx}
-                              className={`p-2.5 sm:p-3 rounded-xl border transition-all ${isActive
-                                  ? 'bg-emerald-50/40 border-emerald-300 shadow-2xs'
-                                  : 'bg-white border-slate-200 hover:border-slate-300'
-                                }`}
-                            >
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                                {/* Left: Corridor & Route Info */}
-                                <div className="min-w-0 flex-1">
-                                  <div className="flex items-center gap-2 mb-1">
-                                    <span className="font-bold text-xs text-slate-900 truncate">
-                                      {trip.route_name || `Trip #${idx + 1}`}
-                                    </span>
-                                    <span className="text-[9px] font-bold bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full border border-slate-200 shrink-0">
-                                      Completed
-                                    </span>
-                                  </div>
-
-                                  {trip.start_location_name && !trip.start_location_name.toLowerCase().startsWith('point #') && !trip.end_location_name?.toLowerCase().startsWith('point #') ? (
-                                    <p className="text-[11px] text-slate-600 truncate">
-                                      <span className="font-semibold text-slate-800">
-                                        {trip.start_location_name} → {trip.end_location_name}
-                                      </span>
-                                    </p>
-                                  ) : (trip.start_trip_time || trip.end_trip_time) ? (
-                                    <p className="text-[11px] font-mono text-slate-500 truncate">
-                                      <span>Timing: {trip.start_trip_time || '08:00 AM'} - {trip.end_trip_time || '06:00 PM'}</span>
-                                    </p>
-                                  ) : null}
-                                </div>
-
-                                {/* Right: Metrics & Action Buttons */}
-                                <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0">
-                                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-600">
-                                    <span className="bg-slate-50 px-2 py-1 rounded-lg border border-slate-200">
-                                      <strong className="text-slate-900 font-sans">{trip.total_distance_km || 0}</strong> KM
-                                    </span>
-                                    <span className="bg-slate-50 px-2 py-1 rounded-lg border border-slate-200">
-                                      ~<strong className="text-slate-900 font-sans">{Math.floor((trip.estimated_travel_time_min || 180) / 60)}h {(trip.estimated_travel_time_min || 180) % 60}m</strong>
-                                    </span>
-                                    {trip.total_tolls_amount > 0 && (
-                                      <span className="bg-slate-50 px-2 py-1 rounded-lg border border-slate-200">
-                                        ₹<strong className="text-slate-900 font-sans">{trip.total_tolls_amount}</strong>
-                                      </span>
-                                    )}
-                                    <span className="bg-slate-50 px-2 py-1 rounded-lg border border-slate-200">
-                                      <strong className="text-slate-900 font-sans">{(() => {
-                                        if (trip.stoppages_count && Number(trip.stoppages_count) > 0) return trip.stoppages_count;
-                                        if (trip.waypoints_json) {
-                                          try {
-                                            const wp = typeof trip.waypoints_json === 'string' ? JSON.parse(trip.waypoints_json) : trip.waypoints_json;
-                                            if (Array.isArray(wp) && wp.length > 0) return wp.length;
-                                          } catch (_) {}
-                                        }
-                                        return 0;
-                                      })()}</strong> Stops
-                                    </span>
-                                  </div>
-
-                                  <div className="flex items-center gap-1.5 ml-auto sm:ml-0">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleViewHistoricalTripOnMap(trip, vehicles[0].id)}
-                                      className="px-2.5 py-1 rounded-lg bg-[#E60012] hover:bg-[#CC0010] text-white font-bold text-[11px] flex items-center gap-1 transition shadow-2xs cursor-pointer shrink-0"
-                                    >
-                                      <MapPin className="w-3 h-3" />
-                                      <span>View on Map</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              /* No Trip Found in this specific date/time window */
+              <div className="p-6 text-center text-amber-900 bg-amber-50/70 rounded-2xl border border-amber-200/90 shadow-2xs">
+                <AlertCircle className="w-6 h-6 text-amber-500 mx-auto mb-1.5" />
+                <h4 className="font-extrabold text-sm text-amber-950">No Trips Found In Selected Time Window</h4>
+                <p className="text-xs text-amber-800 mt-1">
+                  No recorded trip was found for <strong>{selectedFilterVehicle?.registration_no}</strong> between <strong>{formatToDMY(filterStartDate)} {filterStartTime || '00:00'}</strong> and <strong>{formatToDMY(filterEndDate)} {filterEndTime || '23:59'}</strong>.
+                </p>
+                <div className="flex items-center justify-center gap-2 mt-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterStartDate('');
+                      setFilterStartTime('');
+                      setFilterEndDate('');
+                      setFilterEndTime('');
+                    }}
+                    className="px-3 py-1.5 bg-amber-200/80 hover:bg-amber-300 text-amber-950 rounded-xl font-bold text-xs transition cursor-pointer"
+                  >
+                    Reset Filter
+                  </button>
+                  {filterVehicleTrips.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const latest = filterVehicleTrips[0];
+                        const d = normalizeToYMD(latest.trip_date || (latest.created_at ? latest.created_at.split('T')[0] : ''));
+                        if (d) {
+                          setFilterStartDate(d);
+                          setFilterEndDate(d);
+                          setFilterStartTime(latest.start_trip_time || '00:00');
+                          setFilterEndTime(latest.end_trip_time || '23:59');
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-white border border-amber-300 text-amber-950 rounded-xl font-bold text-xs transition cursor-pointer"
+                    >
+                      Show Latest Trip ({formatToDMY(filterVehicleTrips[0]?.trip_date)})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
