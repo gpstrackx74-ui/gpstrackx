@@ -518,16 +518,20 @@ export const UsersManagement: React.FC = () => {
       // Refresh Users list immediately
       await fetchUsers();
 
-      let successDetail = `✅ Successfully imported ${parsedItems.length} Excel file(s)! Allocated ${totalVehiclesAllocated || parsedItems.length} vehicle(s)${vehicleList.length > 0 ? ' (' + vehicleList.slice(0, 10).join(', ') + (vehicleList.length > 10 ? ` +${vehicleList.length - 10} more` : '') + ')' : ''}, and ${totalTxsRecorded} FASTag transactions recorded.`;
+      if (totalVehiclesAllocated === 0 && chunkErrors.length > 0) {
+        setImportErrorMsg(`Failed to import Excel: ${chunkErrors.slice(0, 3).join('; ')}`);
+      } else {
+        let successDetail = `✅ Successfully imported ${parsedItems.length} Excel file(s)! Allocated ${totalVehiclesAllocated || parsedItems.length} vehicle(s)${vehicleList.length > 0 ? ' (' + vehicleList.slice(0, 10).join(', ') + (vehicleList.length > 10 ? ` +${vehicleList.length - 10} more` : '') + ')' : ''}, and ${totalTxsRecorded} FASTag transactions recorded.`;
 
-      if (chunkErrors.length > 0) {
-        successDetail += ` (Note errors: ${chunkErrors.slice(0, 3).join('; ')})`;
-      }
-      if (parseErrors.length > 0) {
-        successDetail += ` (Note: ${parseErrors.length} file(s) skipped due to errors: ${parseErrors.join('; ')})`;
-      }
+        if (chunkErrors.length > 0) {
+          successDetail += ` (Note errors: ${chunkErrors.slice(0, 3).join('; ')})`;
+        }
+        if (parseErrors.length > 0) {
+          successDetail += ` (Note: ${parseErrors.length} file(s) skipped due to errors: ${parseErrors.join('; ')})`;
+        }
 
-      setImportSuccessMsg(successDetail);
+        setImportSuccessMsg(successDetail);
+      }
     } catch (err: any) {
       console.error('Import error:', err);
       setImportErrorMsg(err.message || 'Failed to import Excel files. Please verify sheet format.');

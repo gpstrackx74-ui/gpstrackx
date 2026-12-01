@@ -1639,10 +1639,10 @@ async function processSingleFleetImport(item, adminUserId) {
   }
 
   // 2. Resolve or Create Vehicle for this specific user
-  let targetVehicle = db.prepare('SELECT * FROM vehicles WHERE UPPER(REPLACE(REPLACE(registration_no, "-", ""), " ", "")) = ? AND assigned_user_id = ?').get(cleanReg, targetUser.id);
+  let targetVehicle = db.prepare("SELECT * FROM vehicles WHERE UPPER(REPLACE(REPLACE(registration_no, '-', ''), ' ', '')) = ? AND assigned_user_id = ?").get(cleanReg, targetUser.id);
   if (!targetVehicle) {
     // Check if an unassigned vehicle exists with this registration
-    targetVehicle = db.prepare('SELECT * FROM vehicles WHERE UPPER(REPLACE(REPLACE(registration_no, "-", ""), " ", "")) = ? AND assigned_user_id IS NULL').get(cleanReg);
+    targetVehicle = db.prepare("SELECT * FROM vehicles WHERE UPPER(REPLACE(REPLACE(registration_no, '-', ''), ' ', '')) = ? AND assigned_user_id IS NULL").get(cleanReg);
     if (targetVehicle) {
       db.prepare('UPDATE vehicles SET assigned_user_id = ?, owner_name = COALESCE(?, owner_name) WHERE id = ?').run(targetUser.id, ownerName, targetVehicle.id);
       targetVehicle.assigned_user_id = targetUser.id;
