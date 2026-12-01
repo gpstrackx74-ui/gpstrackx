@@ -16,6 +16,7 @@ node_modules/
 *.sqlite3
 */gpstrackx.db
 */gpstrackx.db-journal
+backend/routes_backup.json
 
 # Logs
 *.log
