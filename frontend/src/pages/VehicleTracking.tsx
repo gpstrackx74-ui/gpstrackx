@@ -7,6 +7,7 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { DMYDateInput, formatToDMY, normalizeToYMD } from '../components/DMYDateInput';
 import { SearchableSelect } from '../components/SearchableSelect';
 import { getHeadingAlongRoute } from '../utils/routePolylineUtils';
+import { captureAndSaveVehicleScreenshot } from '../utils/captureVehicleScreenshot';
 import {
   Navigation,
   Plus,
@@ -29,7 +30,9 @@ import {
   Play,
   Pause,
   RotateCcw,
-  FastForward
+  FastForward,
+  Camera,
+  CheckCircle2
 } from 'lucide-react';
 
 // Helper to format any time string ("HH:mm", "H:mm", "HH:mm:ss", "12hr") to clean "hh:mm AM/PM"
@@ -100,6 +103,11 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playbackIndex, setPlaybackIndex] = useState<number>(0);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+
+  // Admin-only full-size Screenshot Capture state
+  const screenshotRef = React.useRef<HTMLDivElement>(null);
+  const [isCapturingScreenshot, setIsCapturingScreenshot] = useState(false);
+  const [screenshotToast, setScreenshotToast] = useState<{ text: string; isError?: boolean } | null>(null);
 
   const todayYMD = React.useMemo(() => new Date().toISOString().split('T')[0], []);
 
@@ -580,6 +588,52 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
     setPlaybackIndex(0);
   };
 
+  const handleTakeScreenshot = async () => {
+    if (!isAdmin || !screenshotRef.current || !vehicle) return;
+    setIsCapturingScreenshot(true);
+    setScreenshotToast(null);
+    try {
+      const mapCenter: [number, number] =
+        currentPlaybackPoint ||
+        (vehicle.current_lat && Number(vehicle.current_lat) !== 0
+          ? [Number(vehicle.current_lat), Number(vehicle.current_lng)]
+          : activeRoute?.start_lat
+            ? [Number(activeRoute.start_lat), Number(activeRoute.start_lng)]
+            : parsedCoordinates.length > 0
+              ? parsedCoordinates[0]
+              : [21.8974, 82.8]);
+
+      const res = await captureAndSaveVehicleScreenshot({
+        containerEl: screenshotRef.current,
+        registrationNo: vehicle.registration_no,
+        routeCoords: hideRouteLine ? [] : parsedCoordinates,
+        routeColor: activeRoute?.route_color || '#1A73E8',
+        startPoint: hideRouteLine ? null : memoizedStart,
+        endPoint: hideRouteLine ? null : memoizedEnd,
+        stoppages: stoppagesWithTimings,
+        tollGates: hideRouteLine ? [] : routeTolls,
+        vehiclePosition: simulatedVehiclePosition,
+        center: mapCenter,
+        zoom: activeRoute ? (hideRouteLine ? 11 : 8) : 13
+      });
+
+      setScreenshotToast({
+        text: res.savedToFolder
+          ? `Screenshot saved to ${res.folderName || 'screenshot'}/${res.fileName}`
+          : `Screenshot downloaded: ${res.fileName}`
+      });
+      setTimeout(() => setScreenshotToast(null), 5000);
+    } catch (err: any) {
+      setScreenshotToast({
+        text: err?.message || 'Failed to capture screenshot.',
+        isError: true
+      });
+      setTimeout(() => setScreenshotToast(null), 5000);
+    } finally {
+      setIsCapturingScreenshot(false);
+    }
+  };
+
   // Memoize routes and endpoints BEFORE any early return to strictly adhere to React Rules of Hooks
   const trackingRoutes = React.useMemo(() => {
     if (!activeRoute) return [];
@@ -880,8 +934,35 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
 
   return (
     <div className="p-4 sm:p-6 lg:p-7 space-y-4 max-w-7xl mx-auto w-full min-w-0 font-sans">
+      {isAdmin && screenshotToast && (
+        <div
+          data-screenshot-hide="true"
+          className={`p-3 rounded-2xl border text-xs font-bold flex items-center justify-between gap-2 shadow-xs ${
+            screenshotToast.isError
+              ? 'bg-red-50 border-red-200 text-red-700'
+              : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {screenshotToast.isError ? (
+              <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+            )}
+            <span>{screenshotToast.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScreenshotToast(null)}
+            className="text-xs font-black px-2 py-0.5 rounded-lg hover:bg-black/5 cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* ONE LARGE UNIFIED MAIN CONTAINER (ALL-IN-ONE ENTERPRISE LAYOUT) */}
-      <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xs overflow-hidden">
+      <div ref={screenshotRef} className="bg-white rounded-3xl border border-slate-200/90 shadow-xs overflow-hidden">
         {/* Section 1: Back Button, Vehicle Switcher & Action Bar */}
         <div className="p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -931,7 +1012,7 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
 
                 {/* Instant Real-Time Operational Status Switcher (Admin Only) */}
                 {isAdmin && (
-                  <div className="flex items-center gap-1.5 bg-slate-100 px-2 py-0.5 rounded-xl border border-slate-200">
+                  <div data-screenshot-hide="true" className="flex items-center gap-1.5 bg-slate-100 px-2 py-0.5 rounded-xl border border-slate-200">
                     <span className="text-[10px] font-bold text-slate-500 uppercase">Set Status:</span>
                     <select
                       value={vehicle.status || 'stop'}
@@ -974,9 +1055,24 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
+            {isAdmin && (
+              <button
+                type="button"
+                data-screenshot-hide="true"
+                onClick={handleTakeScreenshot}
+                disabled={isCapturingScreenshot}
+                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap flex items-center gap-1.5 disabled:opacity-60"
+                title="Capture full-size screenshot & save to Desktop/screenshot folder"
+              >
+                <Camera className={`w-3.5 h-3.5 text-emerald-400 ${isCapturingScreenshot ? 'animate-pulse' : ''}`} />
+                <span>{isCapturingScreenshot ? 'Capturing...' : 'Screenshot'}</span>
+              </button>
+            )}
+
             {isAdmin && onPlanRoute && (
               <button
                 type="button"
+                data-screenshot-hide="true"
                 onClick={() => onPlanRoute(vehicle.id)}
                 className="px-4 py-2 bg-[#E60012] hover:bg-[#CC0010] text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap"
               >
@@ -1147,7 +1243,7 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
           </div>
 
           {isAdmin && (
-            <div className="flex items-center gap-2 self-end lg:self-auto text-xs">
+            <div data-screenshot-hide="true" className="flex items-center gap-2 self-end lg:self-auto text-xs">
               <button
                 type="button"
                 onClick={() => alert('Exporting PDF Telemetry Report...')}
@@ -1466,22 +1562,24 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
             )}
 
             <div className="flex-1 min-h-[500px] relative">
-              <ErrorBoundary title="Live Telemetry & Road Map">
-                <InteractiveMap
-                  height="520px"
-                  center={currentPlaybackPoint || (vehicle.current_lat && Number(vehicle.current_lat) !== 0 ? [Number(vehicle.current_lat), Number(vehicle.current_lng)] : (activeRoute?.start_lat ? [Number(activeRoute.start_lat), Number(activeRoute.start_lng)] : (parsedCoordinates.length > 0 ? parsedCoordinates[0] : [21.8974, 82.8000])))}
-                  zoom={activeRoute ? (hideRouteLine ? 11 : 8) : 13}
-                  routes={hideRouteLine ? [] : trackingRoutes}
-                  selectedRouteId={hideRouteLine ? '' : (activeRoute ? `active-${activeRoute.id}` : '')}
-                  vehiclePosition={simulatedVehiclePosition}
-                  startPoint={hideRouteLine ? null : memoizedStart}
-                  endPoint={hideRouteLine ? null : memoizedEnd}
-                  stoppages={stoppagesWithTimings}
-                  tollGates={hideRouteLine ? [] : routeTolls}
-                  hideEditTools={true}
-                  hideBreadcrumbs={true}
-                />
-              </ErrorBoundary>
+              <div data-screenshot-map="true" className="w-full">
+                <ErrorBoundary title="Live Telemetry & Road Map">
+                  <InteractiveMap
+                    height="520px"
+                    center={currentPlaybackPoint || (vehicle.current_lat && Number(vehicle.current_lat) !== 0 ? [Number(vehicle.current_lat), Number(vehicle.current_lng)] : (activeRoute?.start_lat ? [Number(activeRoute.start_lat), Number(activeRoute.start_lng)] : (parsedCoordinates.length > 0 ? parsedCoordinates[0] : [21.8974, 82.8000])))}
+                    zoom={activeRoute ? (hideRouteLine ? 11 : 8) : 13}
+                    routes={hideRouteLine ? [] : trackingRoutes}
+                    selectedRouteId={hideRouteLine ? '' : (activeRoute ? `active-${activeRoute.id}` : '')}
+                    vehiclePosition={simulatedVehiclePosition}
+                    startPoint={hideRouteLine ? null : memoizedStart}
+                    endPoint={hideRouteLine ? null : memoizedEnd}
+                    stoppages={stoppagesWithTimings}
+                    tollGates={hideRouteLine ? [] : routeTolls}
+                    hideEditTools={true}
+                    hideBreadcrumbs={true}
+                  />
+                </ErrorBoundary>
+              </div>
 
               {/* Blank Map Notification Banner when no route is allotted on the selected date */}
               {!activeRoute && (

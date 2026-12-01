@@ -2465,6 +2465,43 @@ app.get('/api/locations/search', async (req, res) => {
   res.json(results.slice(0, 15));
 });
 
+// Same-origin CORS-safe Map Tile Proxy for High-Resolution Vehicle Screenshot Capture
+app.get('/api/maps/tile-proxy', (req, res) => {
+  const z = parseInt(String(req.query.z || ''), 10);
+  const x = parseInt(String(req.query.x || ''), 10);
+  const y = parseInt(String(req.query.y || ''), 10);
+  const lyrsRaw = String(req.query.lyrs || 'm').trim();
+  const lyrs = ['m', 'y', 'p', 's', 'h'].includes(lyrsRaw) ? lyrsRaw : 'm';
+
+  if (isNaN(z) || isNaN(x) || isNaN(y) || z < 0 || z > 20 || x < 0 || y < 0) {
+    return res.status(400).send('Invalid tile coordinates');
+  }
+
+  const https = require('https');
+  const sub = `mt${(Math.abs(x + y)) % 4}`;
+  const tileUrl = `https://${sub}.google.com/vt/lyrs=${lyrs}&x=${x}&y=${y}&z=${z}`;
+
+  const proxyReq = https.get(tileUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, timeout: 8000 }, (tileRes) => {
+    if (tileRes.statusCode !== 200) {
+      res.status(tileRes.statusCode || 502).end();
+      tileRes.resume();
+      return;
+    }
+    res.setHeader('Content-Type', tileRes.headers['content-type'] || 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    tileRes.pipe(res);
+  });
+
+  proxyReq.on('error', () => {
+    if (!res.headersSent) res.status(502).end();
+  });
+  proxyReq.on('timeout', () => {
+    proxyReq.destroy();
+    if (!res.headersSent) res.status(504).end();
+  });
+});
+
 // Calculate alternative routes (Admin Only)
 app.post('/api/routes/calculate', authenticateToken, requireAdmin, async (req, res) => {
   const { origin, destination, waypoints = [], manualTolls = [] } = req.body;
