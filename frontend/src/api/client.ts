@@ -14,13 +14,47 @@ export function setAuthToken(token: string) {
 
 export function removeAuthToken() {
   localStorage.removeItem('gpstrackx_token');
+  invalidateApiCache();
+}
+
+// Lightweight in-memory GET cache & in-flight deduplication for fast tab switching
+const CACHEABLE_LIST_PREFIXES = ['/vehicles', '/users', '/dashboard/stats', '/routes/saved-corridors', '/settings', '/trips/all'];
+const CACHE_TTL_MS = 20000;
+const apiGetCache = new Map<string, { data: any; expiresAt: number }>();
+const inFlightGets = new Map<string, Promise<any>>();
+
+export function invalidateApiCache() {
+  apiGetCache.clear();
+}
+
+function isCacheableGet(endpoint: string, method?: string): boolean {
+  if (method && method.toUpperCase() !== 'GET') return false;
+  return CACHEABLE_LIST_PREFIXES.some((prefix) => endpoint === prefix || endpoint.startsWith(`${prefix}?`));
 }
 
 export interface ApiRequestOptions extends RequestInit {
   timeoutMs?: number;
+  bypassCache?: boolean;
 }
 
 export async function apiRequest<T = any>(endpoint: string, options: ApiRequestOptions = {}): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const canCache = isCacheableGet(endpoint, method);
+
+  // Invalidate cached lists whenever any mutating request completes (except auth/estimate probes)
+  const isMutation = method !== 'GET' && !endpoint.startsWith('/auth/') && !endpoint.startsWith('/fastag/estimate');
+
+  if (canCache && !options.bypassCache) {
+    const cached = apiGetCache.get(endpoint);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+    const existingFlight = inFlightGets.get(endpoint);
+    if (existingFlight) {
+      return existingFlight as Promise<T>;
+    }
+  }
+
   const token = getAuthToken();
   const headers: HeadersInit = {
     'Content-Type': 'application/json',
@@ -48,37 +82,53 @@ export async function apiRequest<T = any>(endpoint: string, options: ApiRequestO
     }, timeoutMs);
   }
 
-  try {
-    const response = await fetch(`${API_BASE}${endpoint}`, {
-      ...options,
-      headers,
-      signal
-    });
+  const execPromise = (async () => {
+    try {
+      const response = await fetch(`${API_BASE}${endpoint}`, {
+        ...options,
+        headers,
+        signal
+      });
 
-    if (response.status === 401) {
-      removeAuthToken();
-      localStorage.removeItem('gpstrackx_user');
-      window.dispatchEvent(new Event('gpstrackx_unauthorized'));
-      throw new Error('Unauthorized');
+      if (response.status === 401) {
+        removeAuthToken();
+        localStorage.removeItem('gpstrackx_user');
+        window.dispatchEvent(new Event('gpstrackx_unauthorized'));
+        throw new Error('Unauthorized');
+      }
+
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(data?.error || `Request failed with status ${response.status}`);
+      }
+
+      if (isMutation) {
+        invalidateApiCache();
+      }
+      if (canCache) {
+        apiGetCache.set(endpoint, { data, expiresAt: Date.now() + CACHE_TTL_MS });
+      }
+
+      return data;
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || signal?.aborted) {
+        const reason = (signal as any)?.reason;
+        const msg = reason?.message || (typeof reason === 'string' ? reason : null);
+        throw new Error(msg || 'Request timed out. Please check your internet connection and try again.');
+      }
+      throw err;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      if (canCache) inFlightGets.delete(endpoint);
     }
+  })();
 
-    const data = await response.json().catch(() => null);
-
-    if (!response.ok) {
-      throw new Error(data?.error || `Request failed with status ${response.status}`);
-    }
-
-    return data;
-  } catch (err: any) {
-    if (err?.name === 'AbortError' || signal?.aborted) {
-      const reason = (signal as any)?.reason;
-      const msg = reason?.message || (typeof reason === 'string' ? reason : null);
-      throw new Error(msg || 'Request timed out. Please check your internet connection and try again.');
-    }
-    throw err;
-  } finally {
-    if (timeoutId) clearTimeout(timeoutId);
+  if (canCache && !options.bypassCache) {
+    inFlightGets.set(endpoint, execPromise);
   }
+
+  return execPromise;
 }
 
 export const api = {
@@ -125,14 +175,16 @@ export const api = {
   getStats: () => apiRequest<{ stats: any; recentVehicles: any[] }>('/dashboard/stats'),
 
   // Vehicles
-  getVehicles: (params: { search?: string; type?: string; status?: string; userId?: string } = {}) => {
+  getVehicles: (params: { search?: string; type?: string; status?: string; userId?: string; lite?: boolean } = {}) => {
     const query = new URLSearchParams();
     if (params.search) query.set('search', params.search);
     if (params.type) query.set('type', params.type);
     if (params.status) query.set('status', params.status);
     if (params.userId) query.set('userId', params.userId);
+    if (params.lite) query.set('lite', '1');
     return apiRequest<any[]>(`/vehicles?${query.toString()}`);
   },
+  invalidateCache: invalidateApiCache,
   getVehicle: (id: number | string) => apiRequest<any>(`/vehicles/${id}`),
   createVehicle: (data: any) => apiRequest('/vehicles', { method: 'POST', body: JSON.stringify(data) }),
   updateVehicle: (id: number | string, data: any) => apiRequest(`/vehicles/${id}`, { method: 'PUT', body: JSON.stringify(data) }),

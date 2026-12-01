@@ -1,19 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { api } from './api/client';
 import { Header } from './components/Header';
 import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
-import { Dashboard } from './pages/Dashboard';
-import { Vehicles } from './pages/Vehicles';
-import { RoutePlanning } from './pages/RoutePlanning';
-import { VehicleTracking } from './pages/VehicleTracking';
-import { UsersManagement } from './pages/Users';
-import { SettingsPage } from './pages/Settings';
-import { RegisterImeiPage } from './pages/RegisterImei';
-import { FastagBilling } from './pages/FastagBilling';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { checkAndApplyPendingSearch } from './utils/searchHighlighter';
+
+const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m.Dashboard })));
+const Vehicles = lazy(() => import('./pages/Vehicles').then(m => ({ default: m.Vehicles })));
+const RoutePlanning = lazy(() => import('./pages/RoutePlanning').then(m => ({ default: m.RoutePlanning })));
+const VehicleTracking = lazy(() => import('./pages/VehicleTracking').then(m => ({ default: m.VehicleTracking })));
+const UsersManagement = lazy(() => import('./pages/Users').then(m => ({ default: m.UsersManagement })));
+const SettingsPage = lazy(() => import('./pages/Settings').then(m => ({ default: m.SettingsPage })));
+const RegisterImeiPage = lazy(() => import('./pages/RegisterImei').then(m => ({ default: m.RegisterImeiPage })));
+const FastagBilling = lazy(() => import('./pages/FastagBilling').then(m => ({ default: m.FastagBilling })));
 
 const AppContent: React.FC = () => {
   const { user, loading, isAdmin } = useAuth();
@@ -21,14 +22,7 @@ const AppContent: React.FC = () => {
   const [selectedVehicleId, setSelectedVehicleId] = useState<number | null>(null);
   const [previousTab, setPreviousTab] = useState<'dashboard' | 'vehicles' | 'history'>('vehicles');
   const [routePlanVehicleId, setRoutePlanVehicleId] = useState<number | null>(null);
-  const [userVehicles, setUserVehicles] = useState<any[]>(() => {
-    try {
-      const saved = localStorage.getItem('gpstrackx_cached_vehicles');
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [userVehicles, setUserVehicles] = useState<any[]>([]);
   const [adminMapViewVehicleId, setAdminMapViewVehicleId] = useState<number | null>(null);
   const [selectedHistoricalTrip, setSelectedHistoricalTrip] = useState<any | null>(null);
   const [viewSource, setViewSource] = useState<'assigned-vehicle' | 'trip-history'>('assigned-vehicle');
@@ -38,13 +32,10 @@ const AppContent: React.FC = () => {
     if (user) {
       // Admin defaults to 'vehicle-tracking' (Live User View), regular users default to 'dashboard'
       setCurrentTab(user.role === 'admin' ? 'vehicle-tracking' : 'dashboard');
-      api.getVehicles()
+      api.getVehicles({ lite: true })
         .then((vehs) => {
           if (vehs && Array.isArray(vehs)) {
             setUserVehicles(vehs);
-            try {
-              localStorage.setItem('gpstrackx_cached_vehicles', JSON.stringify(vehs));
-            } catch (_) {}
             if (vehs.length > 0 && user.role !== 'admin') {
               // Pick vehicle with active route or first vehicle for regular users
               const withRoute = vehs.find((v: any) => v.route_name);
@@ -53,19 +44,20 @@ const AppContent: React.FC = () => {
           }
         })
         .catch(() => {});
+    } else {
+      setUserVehicles([]);
+      api.invalidateCache();
     }
   }, [user]);
 
   // Listen for instant fleet updates (e.g. newly linked hardware GPS device)
   useEffect(() => {
     const handleFleetRefresh = () => {
-      api.getVehicles()
+      api.invalidateCache();
+      api.getVehicles({ lite: true })
         .then((vehs) => {
           if (vehs && Array.isArray(vehs)) {
             setUserVehicles(vehs);
-            try {
-              localStorage.setItem('gpstrackx_cached_vehicles', JSON.stringify(vehs));
-            } catch (_) {}
           }
         })
         .catch(() => {});
@@ -155,6 +147,14 @@ const AppContent: React.FC = () => {
 
       {/* Main Content Area (Full Width, Enterprise Modern Layout) */}
       <main className="flex-1 pb-12">
+        <Suspense
+          fallback={
+            <div className="min-h-[60vh] flex flex-col items-center justify-center">
+              <div className="w-8 h-8 border-2 border-slate-900 border-t-transparent rounded-full animate-spin mb-2"></div>
+              <p className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Loading view...</p>
+            </div>
+          }
+        >
         {currentTab === 'dashboard' && (
           <Dashboard 
             onNavigateTab={(tab) => setCurrentTab(tab)} 
@@ -245,6 +245,7 @@ const AppContent: React.FC = () => {
         {currentTab === 'settings' && isAdmin && <SettingsPage />}
 
         {currentTab === 'register-imei' && isAdmin && <RegisterImeiPage />}
+        </Suspense>
       </main>
     </div>
   );

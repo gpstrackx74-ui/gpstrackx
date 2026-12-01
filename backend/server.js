@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const compression = require('compression');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const db = require('./database');
@@ -18,6 +19,7 @@ const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || 'gpstrackx_super_secret_fleet_jwt_key_2026';
 
 // Middleware
+app.use(compression());
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -29,11 +31,14 @@ const publicPath = path.join(__dirname, '../frontend/public');
 
 if (fs.existsSync(distPath)) {
   app.use(express.static(distPath, {
+    maxAge: '7d',
     setHeaders: (res, filePath) => {
       if (filePath.endsWith('index.html')) {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');
+      } else if (filePath.includes(`${path.sep}assets${path.sep}`) || filePath.includes('/assets/')) {
+        res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
       }
     }
   }));
@@ -800,21 +805,23 @@ app.get('/api/dashboard/stats', authenticateToken, (req, res) => {
   const avgSpeed = avgSpeedRow && avgSpeedRow.avgSpeed ? parseFloat(avgSpeedRow.avgSpeed.toFixed(1)) : 0;
 
   const totalUsers = isAdmin ? db.prepare('SELECT COUNT(*) as count FROM users').get().count : 1;
-  const totalRoutes = db.prepare(`SELECT COUNT(*) as count FROM routes r JOIN vehicles v ON (r.vehicle_id = v.id OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(v.registration_no)))) ${vehicleFilter}`).get(...params).count;
+  const totalRoutes = isAdmin
+    ? db.prepare('SELECT COUNT(*) as count FROM routes').get().count
+    : db.prepare(`SELECT COUNT(*) as count FROM routes r JOIN vehicles v ON (r.vehicle_id = v.id OR (r.vehicle_registration_no IS NOT NULL AND LOWER(TRIM(r.vehicle_registration_no)) = LOWER(TRIM(v.registration_no)))) ${vehicleFilter}`).get(...params).count;
 
-  // Recent vehicles with route info
+  // Recent vehicles with route info (slice LIMIT 6 first before joining routes for instant execution)
   const recentVehiclesQuery = `
     SELECT v.*, u.name as owner_name, u.email as owner_email, r.route_name, r.start_location_name, r.end_location_name, r.total_distance_km
-    FROM vehicles v
+    FROM (
+      SELECT * FROM vehicles v ${vehicleFilter} ORDER BY v.updated_at DESC LIMIT 6
+    ) v
     LEFT JOIN users u ON v.assigned_user_id = u.id
     LEFT JOIN routes r ON r.id = (
       SELECT id FROM routes 
       WHERE (vehicle_id = v.id OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
       ORDER BY is_active DESC, id DESC LIMIT 1
     )
-    ${vehicleFilter}
     ORDER BY v.updated_at DESC
-    LIMIT 6
   `;
   const recentVehicles = db.prepare(recentVehiclesQuery).all(...params);
 
@@ -882,9 +889,10 @@ app.get('/api/vehicles', authenticateToken, (req, res) => {
     }
   }
 
+  const isLite = req.query.lite === '1' || req.query.lite === 'true';
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const sql = `
+  const baseVehiclesSql = `
     SELECT 
       v.*,
       COALESCE(v.owner_name, u.name) as owner_name,
@@ -892,36 +900,77 @@ app.get('/api/vehicles', authenticateToken, (req, res) => {
       u.name as customer_name,
       u.email as owner_email,
       u.phone as owner_phone,
-      u.phone as customer_mobile,
-      r.id as route_id,
-      r.route_name,
-      r.start_location_name,
-      r.end_location_name,
-      r.start_lat,
-      r.start_lng,
-      r.end_lat,
-      r.end_lng,
-      r.overview_polyline,
-      r.toll_gates_json,
-      COALESCE(r.total_distance_km, 150) as total_distance_km,
-      COALESCE(r.estimated_travel_time_min, 180) as estimated_travel_time_min,
-      r.route_color,
-      COALESCE(r.start_trip_time, v.start_trip_time, '08:00') as start_trip_time,
-      COALESCE(r.end_trip_time, v.end_trip_time, '18:00') as end_trip_time,
-      COALESCE((SELECT SUM(charges) FROM manual_toll_gates WHERE route_id = r.id), v.total_toll_fee, 340) as total_toll_fee,
-      COALESCE((SELECT COUNT(*) FROM stoppages WHERE route_id = r.id), v.stoppages_count, 2) as stoppages_count
+      u.phone as customer_mobile
     FROM vehicles v
     LEFT JOIN users u ON v.assigned_user_id = u.id
-    LEFT JOIN routes r ON r.id = (
-      SELECT id FROM routes 
-      WHERE (vehicle_id = v.id OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(v.registration_no))))
-      ORDER BY is_active DESC, id DESC LIMIT 1
-    )
     ${whereClause}
     ORDER BY v.id DESC
   `;
+  const baseVehicles = db.prepare(baseVehiclesSql).all(...params);
+  if (baseVehicles.length === 0) {
+    return res.json([]);
+  }
 
-  const vehicles = db.prepare(sql).all(...params);
+  // Batch-load routes, toll sums, and stoppage counts in O(1) queries instead of N*3 correlated subqueries
+  const routeCols = isLite
+    ? 'id, vehicle_id, vehicle_registration_no, route_name, start_location_name, end_location_name, start_lat, start_lng, end_lat, end_lng, total_distance_km, estimated_travel_time_min, route_color, start_trip_time, end_trip_time'
+    : 'id, vehicle_id, vehicle_registration_no, route_name, start_location_name, end_location_name, start_lat, start_lng, end_lat, end_lng, overview_polyline, toll_gates_json, total_distance_km, estimated_travel_time_min, route_color, start_trip_time, end_trip_time';
+
+  const allRoutes = db.prepare(`SELECT ${routeCols} FROM routes ORDER BY is_active DESC, id DESC`).all();
+  const routeByVehicleId = new Map();
+  const routeByLowerReg = new Map();
+  for (const r of allRoutes) {
+    if (r.vehicle_id != null && !routeByVehicleId.has(r.vehicle_id)) {
+      routeByVehicleId.set(r.vehicle_id, r);
+    }
+    if (r.vehicle_registration_no) {
+      const regKey = String(r.vehicle_registration_no).trim().toLowerCase();
+      if (regKey && !routeByLowerReg.has(regKey)) {
+        routeByLowerReg.set(regKey, r);
+      }
+    }
+  }
+
+  const tollSumByRouteId = new Map();
+  for (const row of db.prepare('SELECT route_id, SUM(charges) as total_charges FROM manual_toll_gates GROUP BY route_id').all()) {
+    tollSumByRouteId.set(row.route_id, row.total_charges);
+  }
+
+  const stoppageCountByRouteId = new Map();
+  for (const row of db.prepare('SELECT route_id, COUNT(*) as cnt FROM stoppages GROUP BY route_id').all()) {
+    stoppageCountByRouteId.set(row.route_id, row.cnt);
+  }
+
+  const vehicles = baseVehicles.map(v => {
+    const regKey = v.registration_no ? String(v.registration_no).trim().toLowerCase() : '';
+    const r = routeByVehicleId.get(v.id) || (regKey ? routeByLowerReg.get(regKey) : null) || null;
+    const tollSum = r ? tollSumByRouteId.get(r.id) : undefined;
+    const stopCnt = r ? stoppageCountByRouteId.get(r.id) : undefined;
+    const base = {
+      ...v,
+      route_id: r ? r.id : null,
+      route_name: r ? r.route_name : null,
+      start_location_name: r ? r.start_location_name : null,
+      end_location_name: r ? r.end_location_name : null,
+      start_lat: r ? r.start_lat : null,
+      start_lng: r ? r.start_lng : null,
+      end_lat: r ? r.end_lat : null,
+      end_lng: r ? r.end_lng : null,
+      total_distance_km: r && r.total_distance_km != null ? r.total_distance_km : 150,
+      estimated_travel_time_min: r && r.estimated_travel_time_min != null ? r.estimated_travel_time_min : 180,
+      route_color: r ? r.route_color : null,
+      start_trip_time: (r && r.start_trip_time) || v.start_trip_time || '08:00',
+      end_trip_time: (r && r.end_trip_time) || v.end_trip_time || '18:00',
+      total_toll_fee: tollSum !== undefined && tollSum !== null ? tollSum : (v.total_toll_fee !== undefined && v.total_toll_fee !== null ? v.total_toll_fee : 340),
+      stoppages_count: stopCnt !== undefined && stopCnt !== null ? stopCnt : (v.stoppages_count !== undefined && v.stoppages_count !== null ? v.stoppages_count : 2)
+    };
+    if (!isLite) {
+      base.overview_polyline = r ? r.overview_polyline : null;
+      base.toll_gates_json = r ? r.toll_gates_json : null;
+    }
+    return base;
+  });
+
   res.json(vehicles);
 });
 

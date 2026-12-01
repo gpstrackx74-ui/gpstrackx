@@ -194,7 +194,7 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
 
   // Load available vehicles for instant in-map vehicle switching
   useEffect(() => {
-    api.getVehicles()
+    api.getVehicles({ lite: true })
       .then(vehs => {
         const list = vehs || [];
         setVehicleList(list);

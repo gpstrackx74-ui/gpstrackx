@@ -93,7 +93,7 @@ export const FastagBilling: React.FC = () => {
   // Load vehicles list once on mount (fast startup, avoids re-fetching 2000+ trucks on filter change)
   const fetchVehiclesList = async () => {
     try {
-      const vehRes = await api.getVehicles();
+      const vehRes = await api.getVehicles({ lite: true });
       setVehicles(vehRes || []);
       if (!formVehicleId && vehRes && vehRes.length > 0) {
         setFormVehicleId(String(vehRes[0].id));
@@ -134,6 +134,7 @@ export const FastagBilling: React.FC = () => {
   };
 
   const fetchAllData = async () => {
+    api.invalidateCache();
     await fetchVehiclesList();
     if (selectedVehicleId) {
       await fetchVehicleTransactions(selectedVehicleId);

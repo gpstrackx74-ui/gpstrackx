@@ -393,11 +393,18 @@ function initializeDatabase() {
       CREATE INDEX IF NOT EXISTS idx_fastag_vehicle_id ON fastag_transactions(vehicle_id);
       CREATE INDEX IF NOT EXISTS idx_fastag_reg ON fastag_transactions(vehicle_registration_no);
       CREATE INDEX IF NOT EXISTS idx_fastag_crossing_time ON fastag_transactions(crossing_time);
+      CREATE INDEX IF NOT EXISTS idx_routes_vehicle_id ON routes(vehicle_id, is_active, id);
+      CREATE INDEX IF NOT EXISTS idx_routes_reg ON routes(vehicle_registration_no);
+      CREATE INDEX IF NOT EXISTS idx_tolls_route_id ON manual_toll_gates(route_id);
+      CREATE INDEX IF NOT EXISTS idx_stoppages_route_id ON stoppages(route_id);
+      CREATE INDEX IF NOT EXISTS idx_alloc_user_veh ON vehicle_allocations(user_id, vehicle_id);
+      CREATE INDEX IF NOT EXISTS idx_alloc_veh ON vehicle_allocations(vehicle_id);
     `);
     try {
       db.exec(`
         CREATE INDEX IF NOT EXISTS idx_fastag_clean_reg ON fastag_transactions(UPPER(REPLACE(REPLACE(TRIM(COALESCE(vehicle_registration_no, '')), '-', ''), ' ', '')));
         CREATE INDEX IF NOT EXISTS idx_vehicles_clean_reg ON vehicles(UPPER(REPLACE(REPLACE(TRIM(COALESCE(registration_no, '')), '-', ''), ' ', '')));
+        CREATE INDEX IF NOT EXISTS idx_routes_lower_reg ON routes(LOWER(TRIM(COALESCE(vehicle_registration_no, ''))));
       `);
     } catch (idxErr) { }
   } catch (e) {}
