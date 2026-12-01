@@ -90,28 +90,41 @@ export const FastagBilling: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Load Vehicles & All Transactions
-  const fetchAllData = async () => {
+  // Load vehicles list once on mount (fast startup, avoids re-fetching 2000+ trucks on filter change)
+  const fetchVehiclesList = async () => {
+    try {
+      const vehRes = await api.getVehicles();
+      setVehicles(vehRes || []);
+      if (!formVehicleId && vehRes && vehRes.length > 0) {
+        setFormVehicleId(String(vehRes[0].id));
+      }
+    } catch (err) {
+      console.error('Failed to load vehicles:', err);
+    } finally {
+      if (!selectedVehicleId) {
+        setLoading(false);
+      }
+    }
+  };
+
+  // Load transactions ONLY for the selected vehicle so opening the FASTag page is instant
+  const fetchVehicleTransactions = async (vehId = selectedVehicleId) => {
+    if (!vehId) {
+      setTransactions([]);
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
-      const [txRes, vehRes] = await Promise.all([
-        api.getFastagTransactions({
-          vehicle_id: selectedVehicleId || undefined,
-          start_date: startDate || undefined,
-          end_date: endDate || undefined,
-          search: searchQuery.trim() || undefined
-        }),
-        api.getVehicles()
-      ]);
-
+      const txRes = await api.getFastagTransactions({
+        vehicle_id: vehId,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
+        search: searchQuery.trim() || undefined
+      });
       setTransactions(txRes.transactions || []);
       if (txRes.stats) {
         setStats(txRes.stats);
-      }
-      setVehicles(vehRes || []);
-
-      if (!formVehicleId && vehRes && vehRes.length > 0) {
-        setFormVehicleId(String(vehRes[0].id));
       }
     } catch (err) {
       console.error('Failed to load FASTag data:', err);
@@ -120,17 +133,28 @@ export const FastagBilling: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    fetchAllData();
-  }, [selectedVehicleId, startDate, endDate]);
+  const fetchAllData = async () => {
+    await fetchVehiclesList();
+    if (selectedVehicleId) {
+      await fetchVehicleTransactions(selectedVehicleId);
+    }
+  };
 
-  // Debounced search
   useEffect(() => {
+    fetchVehiclesList();
+  }, []);
+
+  useEffect(() => {
+    if (!selectedVehicleId) {
+      setTransactions([]);
+      setLoading(false);
+      return;
+    }
     const timer = setTimeout(() => {
-      fetchAllData();
-    }, 300);
+      fetchVehicleTransactions(selectedVehicleId);
+    }, searchQuery ? 250 : 0);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [selectedVehicleId, startDate, endDate, searchQuery]);
 
   // Find currently selected vehicle object
   const selectedVehicle = useMemo(() => {
@@ -147,9 +171,10 @@ export const FastagBilling: React.FC = () => {
     const selectedReg = normReg(selectedVehicle?.registration_no);
 
     const filtered = transactions.filter(tx => {
-      const matchVehicle =
-        String(tx.vehicle_id) === String(selectedVehicleId) ||
-        (selectedReg && normReg(tx.vehicle_registration_no) === selectedReg);
+      const txReg = normReg(tx.vehicle_registration_no);
+      const matchVehicle = selectedReg && txReg
+        ? txReg === selectedReg
+        : String(tx.vehicle_id) === String(selectedVehicleId);
       if (!matchVehicle) return false;
 
       // Filter by search query if any

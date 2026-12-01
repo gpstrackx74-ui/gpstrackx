@@ -392,7 +392,14 @@ function initializeDatabase() {
       CREATE INDEX IF NOT EXISTS idx_vehicles_assigned_user ON vehicles(assigned_user_id);
       CREATE INDEX IF NOT EXISTS idx_fastag_vehicle_id ON fastag_transactions(vehicle_id);
       CREATE INDEX IF NOT EXISTS idx_fastag_reg ON fastag_transactions(vehicle_registration_no);
+      CREATE INDEX IF NOT EXISTS idx_fastag_crossing_time ON fastag_transactions(crossing_time);
     `);
+    try {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_fastag_clean_reg ON fastag_transactions(UPPER(REPLACE(REPLACE(TRIM(COALESCE(vehicle_registration_no, '')), '-', ''), ' ', '')));
+        CREATE INDEX IF NOT EXISTS idx_vehicles_clean_reg ON vehicles(UPPER(REPLACE(REPLACE(TRIM(COALESCE(registration_no, '')), '-', ''), ' ', '')));
+      `);
+    } catch (idxErr) { }
   } catch (e) {}
 
   // Strict Security Rule: Ensure Admin accounts never have mobile numbers so they can NEVER be accessed via OTP
@@ -546,6 +553,67 @@ function restoreRoutesFromFile() {
 
 function cleanupDuplicateFastagTransactions() {
   try {
+    // 1. Remove known foreign interleaved batches accidentally attached to MP50ZJ0451 / MP15ZF9199
+    const foreignBatchTxns = [
+      // MP50ZJ0451 foreign batch (72 rows incl. 923963559 BAKORI closing balance 2055)
+      '923849516','923963559','924131263','924176270','924211518','924247027','924325053','924413825',
+      '924522706','924630085','924781703','924829711','924871236','924908614','924978697','925067936',
+      '925161230','925257186','925396078','925435931','925466944','925530019','925674391','925794000',
+      '926002133','926122341','926292980','926345911','926383167','926434561','926576597','926670976',
+      '927307400','927438244','927631847','927682417','927722693','927754464','927821744','927903041',
+      '928020972','928116933','928261069','928296234','928334754','928380075','928527717','928642186',
+      '931417780','931558551','931760076','931820543','931855741','931917414','932071598','932175788',
+      '932387221','932483765','932621018','932663345','932697208','932758418','932904188','933014919',
+      '933454761','933617490','933845707','933919852','933966184','934024586','934137654','934248853',
+      // MP15ZF9199 foreign batch (80 rows)
+      '927761674','927906108','928116920','928175337','928207203','928261868','928396895','928497348',
+      '931460132','931622798','931857378','931925717','931969276','931995445','932058048','932113648',
+      '932253362','932372042','932541059','932592827','932631797','932666839','932736922','932826629',
+      '932940571','933079843','933284617','933339606','933380294','933419534','933568110','933676973',
+      '934029379','934177758','934390575','934453948','934498817','934539005','934621696','934710003',
+      '934862476','934988272','935173973','935222978','935264127','935302439','935373931','935436999',
+      '935556321','935652067','935789068','935830255','935865442','935900484','935982252','936070085',
+      '936244547','936353368','936513344','936556335','936591038','936624678','936697565','936786337',
+      '936957205','937081910','937264151','937314389','937348873','937388119','937524548','937636681',
+      '939895220','939989134','940132167','940164815','940195660','940239576','940371800','940463843'
+    ];
+    try {
+      const delForeign = db.prepare('DELETE FROM fastag_transactions WHERE transaction_id = ?');
+      const delForeignTx = db.transaction((list) => {
+        let removed = 0;
+        for (const t of list) removed += delForeign.run(t).changes;
+        return removed;
+      });
+      const removedForeign = delForeignTx(foreignBatchTxns);
+      if (removedForeign > 0) {
+        console.log(`[Database] Removed ${removedForeign} mismatched foreign-batch FASTag row(s).`);
+      }
+    } catch (fe) { }
+
+    // 2. Re-align any fastag_transactions.vehicle_id that points to a different registration_no
+    try {
+      db.exec(`
+        UPDATE fastag_transactions
+        SET vehicle_id = (
+          SELECT v.id FROM vehicles v
+          WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(v.registration_no, '')), '-', ''), ' ', '')) = UPPER(REPLACE(REPLACE(TRIM(COALESCE(fastag_transactions.vehicle_registration_no, '')), '-', ''), ' ', ''))
+          ORDER BY v.id DESC LIMIT 1
+        )
+        WHERE TRIM(COALESCE(vehicle_registration_no, '')) != ''
+          AND EXISTS (
+            SELECT 1 FROM vehicles v
+            WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(v.registration_no, '')), '-', ''), ' ', '')) = UPPER(REPLACE(REPLACE(TRIM(COALESCE(fastag_transactions.vehicle_registration_no, '')), '-', ''), ' ', ''))
+          )
+          AND (
+            vehicle_id IS NULL
+            OR vehicle_id NOT IN (
+              SELECT v2.id FROM vehicles v2
+              WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(v2.registration_no, '')), '-', ''), ' ', '')) = UPPER(REPLACE(REPLACE(TRIM(COALESCE(fastag_transactions.vehicle_registration_no, '')), '-', ''), ' ', ''))
+            )
+          );
+      `);
+    } catch (ve) { }
+
     const allRows = db.prepare(`
       SELECT id, transaction_id, vehicle_id, vehicle_registration_no, route_id, toll_plaza_name, description, amount, crossing_time
       FROM fastag_transactions

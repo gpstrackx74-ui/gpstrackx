@@ -1778,7 +1778,8 @@ async function processSingleFleetImport(item, adminUserId) {
         const rawTxn = String(tx.transaction_id || tx.transactionId || '').trim();
         const finalTime = tx.crossing_time || `${tx.transaction_date} ${tx.transaction_time || '10:00:00'}`;
         const amount = Math.abs(Number(tx.amount) || 0);
-        const balAfter = Number(tx.closing_balance ?? tx.closingBalance) || 0;
+        const rawBalAfter = tx.closing_balance ?? tx.closingBalance;
+        const balAfter = rawBalAfter !== undefined && rawBalAfter !== null && rawBalAfter !== '' ? (Number(rawBalAfter) || 0) : 0;
         const balBefore = balAfter + amount;
         const desc = String(tx.description || '').trim();
 
@@ -1884,6 +1885,23 @@ async function processSingleFleetImport(item, adminUserId) {
           wallet_balance_after: balAfter
         });
       }
+
+      // Ensure dates present in this Excel ONLY retain exact rows from this Excel (eliminating any stale/foreign bills on those dates)
+      if (importedDateSet.size > 0 && seenBatchTxnIds.size > 0) {
+        const currentForVeh = db.prepare(`
+          SELECT id, transaction_id, crossing_time
+          FROM fastag_transactions
+          WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = ?
+        `).all(cleanReg);
+        const delStaleStmt = db.prepare('DELETE FROM fastag_transactions WHERE id = ?');
+        for (const cr of currentForVeh) {
+          const { dateOnly } = parseFastagTimeParts(cr.crossing_time);
+          const txnKey = String(cr.transaction_id || '').trim().split('.')[0];
+          if (dateOnly && importedDateSet.has(dateOnly) && !seenBatchTxnIds.has(txnKey)) {
+            delStaleStmt.run(cr.id);
+          }
+        }
+      }
     });
 
     insertAllTxns(transactions);
@@ -1934,12 +1952,22 @@ async function processSingleFleetImport(item, adminUserId) {
     if (importedDateSet.size > 0) {
       try {
         const datesArr = Array.from(importedDateSet);
-        await supabaseService.query(`
-          DELETE FROM fastag_transactions
-          WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = $1
-            AND (route_id IS NOT NULL OR transaction_id LIKE 'TXN-FTG-%')
-            AND substring(crossing_time::text from 1 for 10) = ANY($2::text[])
-        `, [cleanReg, datesArr]);
+        const importedTxnArr = txsToSync.map(t => String(t.transaction_id || '').trim()).filter(Boolean);
+        if (importedTxnArr.length > 0) {
+          await supabaseService.query(`
+            DELETE FROM fastag_transactions
+            WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = $1
+              AND substring(crossing_time::text from 1 for 10) = ANY($2::text[])
+              AND transaction_id != ALL($3::text[])
+          `, [cleanReg, datesArr, importedTxnArr]);
+        } else {
+          await supabaseService.query(`
+            DELETE FROM fastag_transactions
+            WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = $1
+              AND (route_id IS NOT NULL OR transaction_id LIKE 'TXN-FTG-%')
+              AND substring(crossing_time::text from 1 for 10) = ANY($2::text[])
+          `, [cleanReg, datesArr]);
+        }
       } catch (cleanErr) { }
     }
 
@@ -3958,12 +3986,16 @@ app.get('/api/fastag/transactions', authenticateToken, (req, res) => {
     }
   }
 
-  if (vehicle_id && vehicle_id !== 'all') {
+  const hasVehicleFilter = Boolean(vehicle_id && vehicle_id !== 'all');
+  if (hasVehicleFilter) {
     const selectedVeh = db.prepare('SELECT id, registration_no FROM vehicles WHERE id = ?').get(Number(vehicle_id));
     const cleanSelectedReg = selectedVeh ? normalizeVehicleReg(selectedVeh.registration_no) : '';
     if (cleanSelectedReg) {
-      conditions.push(`(ft.vehicle_id = ? OR UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) = ?)`);
-      params.push(Number(vehicle_id), cleanSelectedReg);
+      conditions.push(`(
+        UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) = ?
+        OR (TRIM(COALESCE(ft.vehicle_registration_no, '')) = '' AND ft.vehicle_id = ?)
+      )`);
+      params.push(cleanSelectedReg, Number(vehicle_id));
     } else {
       conditions.push('ft.vehicle_id = ?');
       params.push(Number(vehicle_id));
@@ -3998,13 +4030,15 @@ app.get('/api/fastag/transactions', authenticateToken, (req, res) => {
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const hasAnyFilter = hasVehicleFilter || (search && search.trim() !== '') || (date && date.trim() !== '') || (start_date && start_date.trim() !== '') || (end_date && end_date.trim() !== '');
+  const limitClause = hasAnyFilter ? '' : 'LIMIT 200';
 
   try {
     // Strictly join AT MOST ONE vehicle row per transaction so duplicate vehicle entries NEVER double/triple FASTag bills
     const sql = `
       SELECT 
         ft.*,
-        COALESCE(v.registration_no, ft.vehicle_registration_no) as vehicle_registration_no,
+        COALESCE(NULLIF(TRIM(ft.vehicle_registration_no), ''), v.registration_no) as vehicle_registration_no,
         COALESCE(ft.vehicle_id, v.id) as vehicle_id,
         r.route_name,
         r.trip_date as route_trip_date,
@@ -4017,13 +4051,14 @@ app.get('/api/fastag/transactions', authenticateToken, (req, res) => {
         u.phone as customer_mobile
       FROM fastag_transactions ft
       LEFT JOIN vehicles v ON v.id = COALESCE(
-        (SELECT id FROM vehicles WHERE id = ft.vehicle_id LIMIT 1),
-        (SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) ORDER BY id DESC LIMIT 1)
+        ft.vehicle_id,
+        (SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(registration_no, '')), '-', ''), ' ', '')) = UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) ORDER BY id DESC LIMIT 1)
       )
       LEFT JOIN routes r ON ft.route_id = r.id
       LEFT JOIN users u ON v.assigned_user_id = u.id
       ${whereClause}
       ORDER BY ft.crossing_time DESC, ft.id DESC
+      ${limitClause}
     `;
 
     const rawTransactions = db.prepare(sql).all(...params);

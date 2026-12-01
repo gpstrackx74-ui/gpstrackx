@@ -518,8 +518,8 @@ const supabaseService = {
             tx.lane_direction || 'Lane 04 - Dedicated FASTag ETC',
             tx.payment_status || 'SUCCESS',
             tx.crossing_time ? (typeof tx.crossing_time === 'string' ? tx.crossing_time : new Date(tx.crossing_time).toISOString()) : new Date().toISOString(),
-            Number(tx.wallet_balance_before || 15000),
-            Number(tx.wallet_balance_after || 14000)
+            tx.wallet_balance_before !== undefined && tx.wallet_balance_before !== null && tx.wallet_balance_before !== '' ? Number(tx.wallet_balance_before) : 15000,
+            tx.wallet_balance_after !== undefined && tx.wallet_balance_after !== null && tx.wallet_balance_after !== '' ? Number(tx.wallet_balance_after) : 0
           ];
 
           for (const val of fields) {
@@ -537,6 +537,9 @@ const supabaseService = {
             payment_status, crossing_time, wallet_balance_before, wallet_balance_after
           ) VALUES ${valuePlaceholders.join(', ')}
           ON CONFLICT (transaction_id) DO UPDATE SET
+            vehicle_id = EXCLUDED.vehicle_id,
+            vehicle_registration_no = EXCLUDED.vehicle_registration_no,
+            route_id = NULL,
             toll_plaza_name = EXCLUDED.toll_plaza_name,
             description = EXCLUDED.description,
             amount = EXCLUDED.amount,
@@ -843,6 +846,7 @@ const supabaseService = {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(transaction_id) DO UPDATE SET
             vehicle_id = COALESCE(excluded.vehicle_id, fastag_transactions.vehicle_id),
+            vehicle_registration_no = excluded.vehicle_registration_no,
             toll_plaza_name = excluded.toll_plaza_name,
             description = excluded.description,
             amount = excluded.amount,
@@ -854,6 +858,8 @@ const supabaseService = {
         const syncTxsTx = localDb.transaction((txs) => {
           for (const tx of txs) {
             const localVehId = regToVehId.get(normReg(tx.vehicle_registration_no)) || null;
+            const balBefore = tx.wallet_balance_before !== undefined && tx.wallet_balance_before !== null && tx.wallet_balance_before !== '' ? Number(tx.wallet_balance_before) : 15000;
+            const balAfter = tx.wallet_balance_after !== undefined && tx.wallet_balance_after !== null && tx.wallet_balance_after !== '' ? Number(tx.wallet_balance_after) : 0;
             insertTx.run(
               tx.transaction_id, tx.netc_reference_no, tx.tag_id,
               localVehId, tx.vehicle_registration_no,
@@ -866,7 +872,7 @@ const supabaseService = {
               tx.lane_direction || 'Lane 04 - Dedicated FASTag ETC',
               tx.payment_status || 'SUCCESS',
               tx.crossing_time ? (typeof tx.crossing_time === 'string' ? tx.crossing_time : new Date(tx.crossing_time).toISOString()) : new Date().toISOString(),
-              Number(tx.wallet_balance_before || 15000), Number(tx.wallet_balance_after || 14000)
+              balBefore, balAfter
             );
           }
         });

@@ -303,9 +303,16 @@ export const UsersManagement: React.FC = () => {
       return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
     }
     const str = String(val).trim();
-    const parts = str.split(':');
+    const ampmMatch = str.match(/\b(AM|PM)\b/i);
+    const parts = str.replace(/\b(AM|PM)\b/i, '').trim().split(':');
     if (parts.length >= 2) {
-      const h = String(parseInt(parts[0], 10) || 0).padStart(2, '0');
+      let hourNum = parseInt(parts[0], 10) || 0;
+      if (ampmMatch) {
+        const meridiem = ampmMatch[1].toUpperCase();
+        if (meridiem === 'PM' && hourNum < 12) hourNum += 12;
+        if (meridiem === 'AM' && hourNum === 12) hourNum = 0;
+      }
+      const h = String(hourNum).padStart(2, '0');
       const m = String(parseInt(parts[1], 10) || 0).padStart(2, '0');
       const s = parts[2] ? String(parseInt(parts[2], 10) || 0).padStart(2, '0') : '00';
       return `${h}:${m}:${s}`;
@@ -388,7 +395,17 @@ export const UsersManagement: React.FC = () => {
       const rows1: any[][] = XLSX.utils.sheet_to_json(ws1, { header: 1 });
 
       if (rows1.length > 1) {
-        const headers = (rows1[0] || []).map((h: any) => String(h || '').toLowerCase().trim());
+        // Locate header row within the first 5 rows in case a title banner sits on Row 0
+        let headerRowIdx = 0;
+        for (let rIdx = 0; rIdx < Math.min(5, rows1.length); rIdx++) {
+          const candidate = (rows1[rIdx] || []).map((h: any) => String(h || '').toLowerCase().trim());
+          if (candidate.some((h: string) => h.includes('date')) && candidate.some((h: string) => h.includes('amount') || h.includes('balance') || h.includes('desc') || h.includes('transaction'))) {
+            headerRowIdx = rIdx;
+            break;
+          }
+        }
+
+        const headers = (rows1[headerRowIdx] || []).map((h: any) => String(h || '').toLowerCase().trim());
         const dateIdx = headers.findIndex((h: string) => h.includes('date'));
         const timeIdx = headers.findIndex((h: string) => h.includes('time'));
         const natureIdx = headers.findIndex((h: string) => h.includes('nature') || h.includes('type'));
@@ -397,7 +414,7 @@ export const UsersManagement: React.FC = () => {
         const descIdx = headers.findIndex((h: string) => h.includes('desc') || h.includes('particular') || h.includes('plaza'));
         const txnIdIdx = headers.findIndex((h: string) => h.includes('transaction id') || h.includes('txn id') || (h.includes('id') && !h.includes('date') && !h.includes('time')));
 
-        for (let i = 1; i < rows1.length; i++) {
+        for (let i = headerRowIdx + 1; i < rows1.length; i++) {
           const row = rows1[i];
           if (!Array.isArray(row) || row.length === 0) continue;
 
@@ -409,23 +426,27 @@ export const UsersManagement: React.FC = () => {
           const rawDesc = descIdx >= 0 ? row[descIdx] : row[5];
           const rawTxnId = txnIdIdx >= 0 ? row[txnIdIdx] : row[6];
 
-          if (!rawDate && !rawAmount && !rawDesc) continue;
+          const descStr = String(rawDesc || '').trim();
+          const natureStr = String(rawNature || '').trim();
+          if ((!rawDate && !rawTxnId) || /^(grand\s+)?total\b/i.test(descStr) || /^(grand\s+)?total\b/i.test(natureStr)) continue;
+          if (!rawDate && !rawAmount && !descStr) continue;
 
           const tDate = parseExcelDate(rawDate);
           const tTime = parseExcelTime(rawTime);
           const amount = parseFloat(String(rawAmount || '0').replace(/,/g, '')) || 0;
           const balance = parseFloat(String(rawBalance || '0').replace(/,/g, '')) || 0;
-          const desc = String(rawDesc || '').trim();
-          const txnId = String(rawTxnId || '').trim().split('.')[0];
+          const txnId = rawTxnId !== undefined && rawTxnId !== null ? String(rawTxnId).trim().split('.')[0] : '';
+
+          if (amount <= 0 && !txnId && !descStr) continue;
 
           parsedTransactions.push({
             transaction_date: tDate,
             transaction_time: tTime,
             crossing_time: `${tDate} ${tTime}`,
-            nature: String(rawNature || 'Debit').trim(),
+            nature: natureStr || 'Debit',
             amount,
             closing_balance: balance,
-            description: desc,
+            description: descStr,
             transaction_id: txnId
           });
         }
