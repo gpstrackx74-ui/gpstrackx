@@ -140,13 +140,16 @@ export const FastagBilling: React.FC = () => {
     ) || null;
   }, [vehicles, selectedVehicleId]);
 
-  // Filter transactions for currently selected vehicle and date range
+  // Filter & deduplicate transactions for currently selected vehicle and date range
   const vehicleTransactions = useMemo(() => {
     if (!selectedVehicleId) return [];
-    return transactions.filter(tx => {
+    const normReg = (r?: string | null) => String(r || '').replace(/[\s-]/g, '').toUpperCase().trim();
+    const selectedReg = normReg(selectedVehicle?.registration_no);
+
+    const filtered = transactions.filter(tx => {
       const matchVehicle =
         String(tx.vehicle_id) === String(selectedVehicleId) ||
-        (selectedVehicle && tx.vehicle_registration_no?.toUpperCase().trim() === selectedVehicle.registration_no?.toUpperCase().trim());
+        (selectedReg && normReg(tx.vehicle_registration_no) === selectedReg);
       if (!matchVehicle) return false;
 
       // Filter by search query if any
@@ -160,7 +163,44 @@ export const FastagBilling: React.FC = () => {
       }
 
       return true;
-    }).sort((a, b) => {
+    });
+
+    // Strict defensive deduplication so the same toll bill NEVER displays twice
+    const seenTxnIds = new Set<string>();
+    const seenSecondSigs = new Set<string>();
+    const seenMinuteSigs = new Set<string>();
+    const deduped: FastagTransaction[] = [];
+
+    for (const tx of filtered) {
+      const txnKey = formatTransactionId(tx.transaction_id);
+      if (txnKey && seenTxnIds.has(txnKey)) continue;
+
+      const reg = normReg(tx.vehicle_registration_no || selectedReg);
+      const rawTs = String(tx.crossing_time || tx.created_at || '').trim();
+      const ms = rawTs.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/);
+      const mm = rawTs.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})/);
+      const secondKey = ms ? `${ms[1]} ${ms[2]}` : (mm ? `${mm[1]} ${mm[2]}:00` : rawTs.slice(0, 19));
+      const minuteKey = ms ? `${ms[1]} ${ms[2].slice(0, 5)}` : (mm ? `${mm[1]} ${mm[2]}` : rawTs.slice(0, 16));
+      const plazaKey = String(tx.description || tx.toll_plaza_name || '')
+        .toLowerCase()
+        .replace(/^fastag toll payment at\s+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const amtKey = Math.round(Math.abs(Number(tx.amount || 0)) * 100);
+      const secondSig = `${reg}|${secondKey}|${amtKey}|${plazaKey}`;
+      const minuteSig = `${reg}|${minuteKey}|${amtKey}|${plazaKey}`;
+      const isGen = !txnKey || txnKey.startsWith('TXN-') || txnKey.startsWith('IMP-');
+
+      if (reg && secondKey && seenSecondSigs.has(secondSig)) continue;
+      if (reg && minuteKey && isGen && seenMinuteSigs.has(minuteSig)) continue;
+
+      if (txnKey) seenTxnIds.add(txnKey);
+      if (reg && secondKey) seenSecondSigs.add(secondSig);
+      if (reg && minuteKey) seenMinuteSigs.add(minuteSig);
+      deduped.push(tx);
+    }
+
+    return deduped.sort((a, b) => {
       // Sort chronologically ascending
       const dtA = a.crossing_time || a.created_at || '';
       const dtB = b.crossing_time || b.created_at || '';

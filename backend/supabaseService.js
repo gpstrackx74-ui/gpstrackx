@@ -401,7 +401,11 @@ const supabaseService = {
     try {
       let supabaseVehId = null;
       if (tx.vehicle_registration_no) {
-        const vRes = await pool.query('SELECT id FROM vehicles WHERE registration_no = $1', [tx.vehicle_registration_no]);
+        const cleanReg = String(tx.vehicle_registration_no).replace(/[\s-]/g, '').toUpperCase().trim();
+        const vRes = await pool.query(
+          "SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = $1 ORDER BY id DESC LIMIT 1",
+          [cleanReg]
+        );
         if (vRes.rows.length > 0) supabaseVehId = vRes.rows[0].id;
       }
 
@@ -448,34 +452,50 @@ const supabaseService = {
     }
   },
 
-  // Batch sync FASTag Toll transactions to Supabase with multi-row SQL chunking
+  // Batch sync FASTag Toll transactions to Supabase with multi-row SQL chunking & deduplication
   async syncFastagTransactionsBatch(txList) {
     if (!pool || !Array.isArray(txList) || txList.length === 0) return;
     try {
+      // Deduplicate by transaction_id inside txList so Postgres ON CONFLICT never collides within same statement
+      const seenIds = new Set();
+      const uniqueTxList = [];
+      for (const tx of txList) {
+        const idKey = String(tx.transaction_id || '').trim();
+        if (!idKey || seenIds.has(idKey)) continue;
+        seenIds.add(idKey);
+        uniqueTxList.push(tx);
+      }
+      if (uniqueTxList.length === 0) return;
+
       // Resolve Supabase vehicle ID for distinct registration_nos
       const regMap = new Map();
-      for (const tx of txList) {
-        if (tx.vehicle_registration_no && !regMap.has(tx.vehicle_registration_no)) {
-          regMap.set(tx.vehicle_registration_no, null);
+      for (const tx of uniqueTxList) {
+        const cleanReg = tx.vehicle_registration_no ? String(tx.vehicle_registration_no).replace(/[\s-]/g, '').toUpperCase().trim() : '';
+        if (cleanReg && !regMap.has(cleanReg)) {
+          regMap.set(cleanReg, null);
         }
       }
 
       for (const reg of regMap.keys()) {
         try {
-          const vRow = await pool.query('SELECT id FROM vehicles WHERE registration_no = $1', [reg]);
+          const vRow = await pool.query(
+            "SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = $1 ORDER BY id DESC LIMIT 1",
+            [reg]
+          );
           if (vRow && vRow.rows.length > 0) regMap.set(reg, vRow.rows[0].id);
         } catch (e) { }
       }
 
       const CHUNK_SIZE = 40;
-      for (let i = 0; i < txList.length; i += CHUNK_SIZE) {
-        const chunk = txList.slice(i, i + CHUNK_SIZE);
+      for (let i = 0; i < uniqueTxList.length; i += CHUNK_SIZE) {
+        const chunk = uniqueTxList.slice(i, i + CHUNK_SIZE);
         const valuePlaceholders = [];
         const queryParams = [];
         let paramIdx = 1;
 
         for (const tx of chunk) {
-          const supabaseVehId = (tx.vehicle_registration_no ? regMap.get(tx.vehicle_registration_no) : null) || tx.vehicle_id || null;
+          const cleanReg = tx.vehicle_registration_no ? String(tx.vehicle_registration_no).replace(/[\s-]/g, '').toUpperCase().trim() : '';
+          const supabaseVehId = (cleanReg ? regMap.get(cleanReg) : null) || tx.vehicle_id || null;
           const placeholders = [];
           const fields = [
             tx.transaction_id,
@@ -805,11 +825,13 @@ const supabaseService = {
         `);
       } catch (e) { }
 
-      // 5. Sync FASTag Transactions (Single SQLite transaction, instantaneous)
+      // 5. Sync FASTag Transactions (Single SQLite transaction, normalized & deduplicated)
       if (fastagRes && fastagRes.rows.length > 0) {
+        const normReg = (r) => String(r || '').replace(/[\s-]/g, '').toUpperCase().trim();
         const regToVehId = new Map();
-        for (const v of localDb.prepare('SELECT id, registration_no FROM vehicles').all()) {
-          regToVehId.set(v.registration_no, v.id);
+        for (const v of localDb.prepare('SELECT id, registration_no FROM vehicles ORDER BY id ASC').all()) {
+          const key = normReg(v.registration_no);
+          if (key) regToVehId.set(key, v.id);
         }
 
         const insertTx = localDb.prepare(`
@@ -820,6 +842,7 @@ const supabaseService = {
             payment_status, crossing_time, wallet_balance_before, wallet_balance_after
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(transaction_id) DO UPDATE SET
+            vehicle_id = COALESCE(excluded.vehicle_id, fastag_transactions.vehicle_id),
             toll_plaza_name = excluded.toll_plaza_name,
             description = excluded.description,
             amount = excluded.amount,
@@ -830,7 +853,7 @@ const supabaseService = {
 
         const syncTxsTx = localDb.transaction((txs) => {
           for (const tx of txs) {
-            const localVehId = regToVehId.get(tx.vehicle_registration_no) || null;
+            const localVehId = regToVehId.get(normReg(tx.vehicle_registration_no)) || null;
             insertTx.run(
               tx.transaction_id, tx.netc_reference_no, tx.tag_id,
               localVehId, tx.vehicle_registration_no,
@@ -848,6 +871,9 @@ const supabaseService = {
           }
         });
         syncTxsTx(fastagRes.rows);
+        if (typeof localDb.cleanupDuplicateFastagTransactions === 'function') {
+          localDb.cleanupDuplicateFastagTransactions();
+        }
       }
 
       // 6. Sync Saved Corridors permanently between Cloud Supabase & Local SQLite

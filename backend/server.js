@@ -12,6 +12,7 @@ const { createHardwareGpsRouter } = require('./hardwareGpsRouter');
 const { startGpsHardwareServer } = require('./gpsHardwareServer');
 
 const path = require('path');
+const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || 'gpstrackx_super_secret_fleet_jwt_key_2026';
@@ -118,6 +119,108 @@ function isValidIndianVehicleReg(reg) {
 function cleanPhoneNumber(phone) {
   if (!phone) return '';
   return String(phone).replace(/[^0-9]/g, '').slice(-10);
+}
+
+function normalizeVehicleReg(reg) {
+  return String(reg || '').replace(/[\s-]/g, '').toUpperCase().trim();
+}
+
+function parseFastagTimeParts(ts) {
+  const s = String(ts || '').trim();
+  const ms = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/);
+  if (ms) return { dateOnly: ms[1], secondKey: `${ms[1]} ${ms[2]}`, minuteKey: `${ms[1]} ${ms[2].slice(0, 5)}` };
+  const mm = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})/);
+  if (mm) return { dateOnly: mm[1], secondKey: `${mm[1]} ${mm[2]}:00`, minuteKey: `${mm[1]} ${mm[2]}` };
+  const dOnly = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return { dateOnly: dOnly ? dOnly[1] : s.slice(0, 10), secondKey: s.slice(0, 19), minuteKey: s.slice(0, 16) };
+}
+
+function normalizeFastagPlaza(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/^fastag toll payment at\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isFakeRouteFastagTx(tx) {
+  return Boolean(tx?.route_id != null || String(tx?.transaction_id || '').startsWith('TXN-FTG-'));
+}
+
+function isGeneratedFastagTxnId(txnId) {
+  const s = String(txnId || '').trim();
+  return !s || s.startsWith('TXN-') || s.startsWith('IMP-');
+}
+
+function buildFastagSignature(tx, precision = 'minute') {
+  const reg = normalizeVehicleReg(tx.vehicle_registration_no);
+  const { secondKey, minuteKey } = parseFastagTimeParts(tx.crossing_time || tx.created_at);
+  const timeKey = precision === 'second' ? secondKey : minuteKey;
+  const amtKey = Math.round(Math.abs(Number(tx.amount || 0)) * 100);
+  const plazaKey = normalizeFastagPlaza(tx.description || tx.toll_plaza_name);
+  return `${reg}|${timeKey}|${amtKey}|${plazaKey}`;
+}
+
+function deduplicateFastagRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  // Track dates per vehicle that have authentic (non-fake) FASTag bills
+  const realVehicleDates = new Set();
+  for (const r of rows) {
+    if (!isFakeRouteFastagTx(r)) {
+      const reg = normalizeVehicleReg(r.vehicle_registration_no);
+      const { dateOnly } = parseFastagTimeParts(r.crossing_time || r.created_at);
+      if (reg && dateOnly) realVehicleDates.add(`${reg}|${dateOnly}`);
+    }
+  }
+
+  // Prioritize real authentic rows first, preserving distinct bank transaction IDs
+  const realRows = rows.filter(r => !isFakeRouteFastagTx(r) && !isGeneratedFastagTxnId(r.transaction_id));
+  const genRows = rows.filter(r => !isFakeRouteFastagTx(r) && isGeneratedFastagTxnId(r.transaction_id));
+  const fakeRows = rows.filter(r => isFakeRouteFastagTx(r));
+  const ordered = [...realRows, ...genRows, ...fakeRows];
+
+  const seenTxnIds = new Set();
+  const seenSecondSigs = new Set();
+  const seenMinuteSigs = new Set();
+  const result = [];
+
+  for (const r of ordered) {
+    const reg = normalizeVehicleReg(r.vehicle_registration_no);
+    const { dateOnly } = parseFastagTimeParts(r.crossing_time || r.created_at);
+    if (isFakeRouteFastagTx(r) && reg && dateOnly && realVehicleDates.has(`${reg}|${dateOnly}`)) {
+      continue;
+    }
+
+    const txnKey = String(r.transaction_id || '').trim().split('.')[0];
+    if (txnKey && seenTxnIds.has(txnKey)) {
+      continue;
+    }
+
+    const secondSig = buildFastagSignature(r, 'second');
+    const minuteSig = buildFastagSignature(r, 'minute');
+    if (reg && secondSig && seenSecondSigs.has(secondSig)) {
+      continue;
+    }
+    if (reg && minuteSig && isGeneratedFastagTxnId(txnKey) && seenMinuteSigs.has(minuteSig)) {
+      continue;
+    }
+
+    if (txnKey) seenTxnIds.add(txnKey);
+    if (reg && secondSig) seenSecondSigs.add(secondSig);
+    if (reg && minuteSig) seenMinuteSigs.add(minuteSig);
+    result.push(r);
+  }
+
+  // Restore chronological crossing_time DESC order
+  result.sort((a, b) => {
+    const dtA = String(a.crossing_time || a.created_at || '');
+    const dtB = String(b.crossing_time || b.created_at || '');
+    const cmp = dtB.localeCompare(dtA);
+    if (cmp !== 0) return cmp;
+    return Number(b.id || 0) - Number(a.id || 0);
+  });
+
+  return result;
 }
 
 // Helper: Get all user IDs associated with a user or sharing the same 10-digit mobile number
@@ -1582,9 +1685,10 @@ async function processSingleFleetImport(item, adminUserId) {
     `).run(targetVehicle.id, targetUser.id, adminUserId || 1);
   } catch (e) { }
 
-  // 3. Process Sheet 1: FASTag Transactions
+  // 3. Process Sheet 1: FASTag Transactions (100% Idempotent & Deduplicated, Original Replaces Any Fake Route Tolls)
   let createdTxnsCount = 0;
   const txsToSync = [];
+  const importedDateSet = new Set();
 
   if (Array.isArray(transactions) && transactions.length > 0) {
     try {
@@ -1602,25 +1706,97 @@ async function processSingleFleetImport(item, adminUserId) {
         lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(transaction_id) DO UPDATE SET
+        vehicle_id = excluded.vehicle_id,
+        vehicle_registration_no = excluded.vehicle_registration_no,
+        route_id = NULL,
         toll_plaza_name = excluded.toll_plaza_name,
         description = excluded.description,
         amount = excluded.amount,
+        base_toll_fee = excluded.base_toll_fee,
         crossing_time = excluded.crossing_time,
         wallet_balance_after = excluded.wallet_balance_after,
         wallet_balance_before = excluded.wallet_balance_before
     `);
 
     const insertAllTxns = db.transaction((txList) => {
+      // Collect imported dates & remove any auto-generated fake route tolls for this vehicle on those dates
+      for (const tx of txList) {
+        const rawTime = tx.crossing_time || `${tx.transaction_date || ''} ${tx.transaction_time || '10:00:00'}`.trim();
+        const { dateOnly } = parseFastagTimeParts(rawTime);
+        if (dateOnly && /^\d{4}-\d{2}-\d{2}$/.test(dateOnly)) {
+          importedDateSet.add(dateOnly);
+        }
+      }
+
+      if (importedDateSet.size > 0) {
+        const fakeRowsForVeh = db.prepare(`
+          SELECT id, crossing_time FROM fastag_transactions
+          WHERE (UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = ? OR vehicle_id = ?)
+            AND (route_id IS NOT NULL OR transaction_id LIKE 'TXN-FTG-%')
+        `).all(cleanReg, targetVehicle.id);
+
+        const delFakeStmt = db.prepare('DELETE FROM fastag_transactions WHERE id = ?');
+        for (const fr of fakeRowsForVeh) {
+          const { dateOnly } = parseFastagTimeParts(fr.crossing_time);
+          if (dateOnly && importedDateSet.has(dateOnly)) {
+            delFakeStmt.run(fr.id);
+          }
+        }
+      }
+
+      // Build lookup of existing authentic transactions for this vehicle so re-importing the same Excel never doubles
+      const existingRows = db.prepare(`
+        SELECT id, transaction_id, vehicle_registration_no, toll_plaza_name, description, amount, crossing_time
+        FROM fastag_transactions
+        WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = ?
+          AND (route_id IS NULL AND transaction_id NOT LIKE 'TXN-FTG-%')
+      `).all(cleanReg);
+
+      const existingSecondSigToTxnId = new Map();
+      const existingMinuteSigToTxnId = new Map();
+      for (const er of existingRows) {
+        existingSecondSigToTxnId.set(buildFastagSignature(er, 'second'), er.transaction_id);
+        existingMinuteSigToTxnId.set(buildFastagSignature(er, 'minute'), er.transaction_id);
+      }
+
+      const seenBatchTxnIds = new Set();
+      const seenBatchSecondSigs = new Set();
+      const seenBatchMinuteSigs = new Set();
+
       for (const tx of txList) {
         const rawTxn = String(tx.transaction_id || tx.transactionId || '').trim();
-        const txnId = (rawTxn.includes('.') ? rawTxn.split('.')[0] : rawTxn) || fastagService.generateTransactionId(tx.crossing_time);
-        const netcRef = `NETC${txnId}`;
-        const tagId = `TAG-${cleanReg}`;
         const finalTime = tx.crossing_time || `${tx.transaction_date} ${tx.transaction_time || '10:00:00'}`;
         const amount = Math.abs(Number(tx.amount) || 0);
         const balAfter = Number(tx.closing_balance ?? tx.closingBalance) || 0;
         const balBefore = balAfter + amount;
         const desc = String(tx.description || '').trim();
+
+        const cleanInputTxn = rawTxn ? (rawTxn.includes('.') ? rawTxn.split('.')[0] : rawTxn) : '';
+        const { secondKey, minuteKey } = parseFastagTimeParts(finalTime);
+        const cleanPlaza = normalizeFastagPlaza(desc);
+        const secondSig = `${cleanReg}|${secondKey}|${Math.round(amount * 100)}|${cleanPlaza}`;
+        const minuteSig = `${cleanReg}|${minuteKey}|${Math.round(amount * 100)}|${cleanPlaza}`;
+
+        // Deduplicate within the same Excel upload (exact TXN ID, exact second, or missing-TXN minute match)
+        if (cleanInputTxn && seenBatchTxnIds.has(cleanInputTxn)) continue;
+        if (seenBatchSecondSigs.has(secondSig)) continue;
+        if (!cleanInputTxn && seenBatchMinuteSigs.has(minuteSig)) continue;
+
+        // Reuse existing authentic transaction_id if the same slot/bill was already imported earlier
+        let txnId = cleanInputTxn || existingSecondSigToTxnId.get(secondSig) || existingMinuteSigToTxnId.get(minuteSig);
+        if (!txnId) {
+          const detHash = crypto.createHash('md5').update(secondSig).digest('hex').slice(0, 12).toUpperCase();
+          txnId = `IMP-${detHash}`;
+        }
+
+        seenBatchTxnIds.add(txnId);
+        seenBatchSecondSigs.add(secondSig);
+        seenBatchMinuteSigs.add(minuteSig);
+        existingSecondSigToTxnId.set(secondSig, txnId);
+        existingMinuteSigToTxnId.set(minuteSig, txnId);
+
+        const netcRef = `NETC${txnId}`;
+        const tagId = `TAG-${cleanReg}`;
 
         const tariff = fastagService.getTruckTollTariff(23.0125, 79.0841, desc);
         let plazaLat = tariff.lat || 23.0125;
@@ -1702,11 +1878,15 @@ async function processSingleFleetImport(item, adminUserId) {
     insertAllTxns(transactions);
 
     try {
-      const totalToll = db.prepare('SELECT SUM(amount) as total FROM fastag_transactions WHERE vehicle_id = ?').get(targetVehicle.id);
-      if (totalToll && totalToll.total) {
-        db.prepare('UPDATE vehicles SET total_toll_fee = ? WHERE id = ?').run(totalToll.total, targetVehicle.id);
-        targetVehicle.total_toll_fee = totalToll.total;
-      }
+      const vehRows = db.prepare(`
+        SELECT id, transaction_id, vehicle_registration_no, route_id, toll_plaza_name, description, amount, crossing_time
+        FROM fastag_transactions
+        WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = ?
+      `).all(cleanReg);
+      const dedupedVehRows = deduplicateFastagRows(vehRows);
+      const totalTollSum = dedupedVehRows.reduce((acc, r) => acc + (Number(r.amount) || 0), 0);
+      db.prepare('UPDATE vehicles SET total_toll_fee = ? WHERE id = ?').run(totalTollSum, targetVehicle.id);
+      targetVehicle.total_toll_fee = totalTollSum;
     } catch (e) { }
   }
 
@@ -1739,6 +1919,18 @@ async function processSingleFleetImport(item, adminUserId) {
       notes: 'Allocated via Excel Import'
     });
     console.log(`[Excel Import Log] Cloud Allocation Synced: Vehicle "${cleanReg}" -> User "${targetUser.name}"`);
+
+    if (importedDateSet.size > 0) {
+      try {
+        const datesArr = Array.from(importedDateSet);
+        await supabaseService.query(`
+          DELETE FROM fastag_transactions
+          WHERE UPPER(REPLACE(REPLACE(TRIM(vehicle_registration_no), '-', ''), ' ', '')) = $1
+            AND (route_id IS NOT NULL OR transaction_id LIKE 'TXN-FTG-%')
+            AND substring(crossing_time::text from 1 for 10) = ANY($2::text[])
+        `, [cleanReg, datesArr]);
+      } catch (cleanErr) { }
+    }
 
     if (txsToSync.length > 0) {
       await supabaseService.syncFastagTransactionsBatch(txsToSync);
@@ -2743,55 +2935,8 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           });
         }
 
-        // Generate FASTag transactions
-        if (toll_gates && Array.isArray(toll_gates) && toll_gates.length > 0) {
-          const fastagInsert = db.prepare(`
-            INSERT INTO fastag_transactions (
-              transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
-              vehicle_class, route_id, toll_plaza_name, highway_name, lat, lng,
-              amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
-              lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `);
-
-          let currentWalletBal = 25000.0;
-          const tagId = fastagService.generateTagId(vehicleRegNo);
-
-          toll_gates.forEach((tg, tIdx) => {
-            const tariff = fastagService.getTruckTollTariff(tg.lat, tg.lng, tg.name);
-            const amount = tg.charges && tg.charges > 0 ? tg.charges : tariff.truckRate;
-            const offsetMins = (tIdx + 1) * 45;
-            const crossingTime = fastagService.formatCrossingTimestamp(tripItem.sD, tripItem.sT, offsetMins);
-            const txnId = fastagService.generateTransactionId(crossingTime);
-            const netcRef = fastagService.generateNetcReference(crossingTime);
-            const balBefore = currentWalletBal;
-            currentWalletBal = Math.max(0, currentWalletBal - amount);
-
-            fastagInsert.run(
-              txnId,
-              netcRef,
-              tagId,
-              vId,
-              vehicleRegNo,
-              'Commercial Truck (HCV / 3-Axle Truck)',
-              routeId,
-              tariff.officialName,
-              tariff.highway,
-              Number(tg.lat || 0),
-              Number(tg.lng || 0),
-              amount,
-              amount,
-              0,
-              tariff.concessionaire,
-              tariff.gstin,
-              `Lane 0${(tIdx % 4) + 1} - Dedicated FASTag ETC`,
-              'SUCCESS',
-              crossingTime,
-              balBefore,
-              currentWalletBal
-            );
-          });
-        }
+        // Note: Do NOT auto-generate fake FASTag bills when planning/importing routes;
+        // FASTag billing strictly shows authentic imported FASTag statements & admin manual bills.
 
         createdRoutes.push({
           id: routeId,
@@ -3122,55 +3267,8 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
       });
     }
 
-    // Auto-generate official FASTag Toll Debits & Tax Invoices for this commercial vehicle trip
-    if (toll_gates && Array.isArray(toll_gates) && toll_gates.length > 0) {
-      const fastagInsert = db.prepare(`
-        INSERT INTO fastag_transactions (
-          transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
-          vehicle_class, route_id, toll_plaza_name, highway_name, lat, lng,
-          amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
-          lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      let currentWalletBal = 25000.0;
-      const tagId = fastagService.generateTagId(vehicleRegNo);
-
-      toll_gates.forEach((tg, idx) => {
-        const tariff = fastagService.getTruckTollTariff(tg.lat, tg.lng, tg.name);
-        const amount = tg.charges && tg.charges > 0 ? tg.charges : tariff.truckRate;
-        const offsetMins = (idx + 1) * 45;
-        const crossingTime = fastagService.formatCrossingTimestamp(trip_date, start_trip_time, offsetMins);
-        const txnId = fastagService.generateTransactionId(crossingTime);
-        const netcRef = fastagService.generateNetcReference(crossingTime);
-        const balBefore = currentWalletBal;
-        currentWalletBal = Math.max(0, currentWalletBal - amount);
-
-        fastagInsert.run(
-          txnId,
-          netcRef,
-          tagId,
-          vehicle_id,
-          vehicleRegNo,
-          'Commercial Truck (HCV / 3-Axle Truck)',
-          routeId,
-          tariff.officialName,
-          tariff.highway,
-          Number(tg.lat || 0),
-          Number(tg.lng || 0),
-          amount,
-          amount,
-          0,
-          tariff.concessionaire,
-          tariff.gstin,
-          `Lane 0${(idx % 4) + 1} - Dedicated FASTag ETC`,
-          'SUCCESS',
-          crossingTime,
-          balBefore,
-          currentWalletBal
-        );
-      });
-    }
+    // Note: Do NOT auto-generate fake FASTag bills during route creation;
+    // only authentic FASTag statements & admin manual bills are stored.
 
     // Update vehicle's coordinates, times, tolls, stoppages, and status
     db.prepare(`
@@ -3793,14 +3891,35 @@ app.get('/api/fastag/transactions', authenticateToken, (req, res) => {
       conditions.push('1 = 0');
     } else {
       const vPlaceholders = accessibleVehicleIds.map(() => '?').join(',');
-      conditions.push(`ft.vehicle_id IN (${vPlaceholders})`);
-      params.push(...accessibleVehicleIds);
+      const accessibleVehRows = db.prepare(`SELECT DISTINCT registration_no FROM vehicles WHERE id IN (${vPlaceholders})`).all(...accessibleVehicleIds);
+      const accessibleRegs = Array.from(new Set(accessibleVehRows.map(v => normalizeVehicleReg(v.registration_no)).filter(Boolean)));
+      if (accessibleRegs.length > 0) {
+        const regPlaceholders = accessibleRegs.map(() => '?').join(',');
+        conditions.push(`(
+          ft.vehicle_id IN (${vPlaceholders})
+          OR (
+            (ft.vehicle_id IS NULL OR ft.vehicle_id NOT IN (SELECT id FROM vehicles))
+            AND UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) IN (${regPlaceholders})
+          )
+        )`);
+        params.push(...accessibleVehicleIds, ...accessibleRegs);
+      } else {
+        conditions.push(`ft.vehicle_id IN (${vPlaceholders})`);
+        params.push(...accessibleVehicleIds);
+      }
     }
   }
 
   if (vehicle_id && vehicle_id !== 'all') {
-    conditions.push('ft.vehicle_id = ?');
-    params.push(Number(vehicle_id));
+    const selectedVeh = db.prepare('SELECT id, registration_no FROM vehicles WHERE id = ?').get(Number(vehicle_id));
+    const cleanSelectedReg = selectedVeh ? normalizeVehicleReg(selectedVeh.registration_no) : '';
+    if (cleanSelectedReg) {
+      conditions.push(`(ft.vehicle_id = ? OR UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) = ?)`);
+      params.push(Number(vehicle_id), cleanSelectedReg);
+    } else {
+      conditions.push('ft.vehicle_id = ?');
+      params.push(Number(vehicle_id));
+    }
   }
 
   if (search && search.trim() !== '') {
@@ -3833,6 +3952,7 @@ app.get('/api/fastag/transactions', authenticateToken, (req, res) => {
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   try {
+    // Strictly join AT MOST ONE vehicle row per transaction so duplicate vehicle entries NEVER double/triple FASTag bills
     const sql = `
       SELECT 
         ft.*,
@@ -3848,57 +3968,24 @@ app.get('/api/fastag/transactions', authenticateToken, (req, res) => {
         u.phone as driver_phone,
         u.phone as customer_mobile
       FROM fastag_transactions ft
-      LEFT JOIN vehicles v ON (ft.vehicle_id = v.id OR ft.vehicle_registration_no = v.registration_no)
+      LEFT JOIN vehicles v ON v.id = COALESCE(
+        (SELECT id FROM vehicles WHERE id = ft.vehicle_id LIMIT 1),
+        (SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = UPPER(REPLACE(REPLACE(TRIM(COALESCE(ft.vehicle_registration_no, '')), '-', ''), ' ', '')) ORDER BY id DESC LIMIT 1)
+      )
       LEFT JOIN routes r ON ft.route_id = r.id
       LEFT JOIN users u ON v.assigned_user_id = u.id
       ${whereClause}
       ORDER BY ft.crossing_time DESC, ft.id DESC
     `;
 
-    let transactions = db.prepare(sql).all(...params);
+    const rawTransactions = db.prepare(sql).all(...params);
+    // Strict deduplication: remove duplicate TXN IDs, same-slot duplicates, and any fake route bills overlapping real bills
+    const transactions = deduplicateFastagRows(rawTransactions);
 
-    // Self-healing: If no transactions found but routes exist with tolls in toll_gates_json, auto-generate them!
-    if (transactions.length === 0 && (!search || search.trim() === '') && (!date || date.trim() === '')) {
-      const routesWithTolls = db.prepare("SELECT * FROM routes WHERE toll_gates_json IS NOT NULL AND toll_gates_json != '[]'").all();
-      for (const r of routesWithTolls) {
-        try {
-          const tolls = JSON.parse(r.toll_gates_json || '[]');
-          if (Array.isArray(tolls) && tolls.length > 0) {
-            const veh = db.prepare('SELECT registration_no FROM vehicles WHERE id = ?').get(r.vehicle_id);
-            const regNo = veh?.registration_no || `TRUCK-${r.vehicle_id || 1}`;
-            const fastagInsert = db.prepare(`
-              INSERT INTO fastag_transactions (
-                transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
-                vehicle_class, route_id, toll_plaza_name, highway_name, lat, lng,
-                amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
-                lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `);
-            tolls.forEach((tg, idx) => {
-              const fee = Number(tg.charges) || 170;
-              const txnId = `TXN-FTG-${Date.now()}-${idx + 1}-${r.id}`;
-              const netcRef = `NETC${Date.now()}${idx + 1}`;
-              const tagId = `607418-TAG-${regNo.replace(/[^A-Za-z0-9]/g, '')}`;
-              const crossingTime = r.trip_date ? `${r.trip_date}T${r.start_trip_time || '08:00'}:00.000Z` : new Date().toISOString();
-              fastagInsert.run(
-                txnId, netcRef, tagId, r.vehicle_id, regNo,
-                'Commercial Truck (HCV / 3-Axle Truck)', r.id, tg.name || `NH Toll Plaza #${idx + 1}`,
-                'National Highway FASTag Corridor', Number(tg.lat || 0), Number(tg.lng || 0),
-                fee, fee, 0, 'National Highways Authority of India (NHAI)', '22AAACN0123M1Z5',
-                `Lane 0${(idx % 4) + 1} - Dedicated FASTag ETC`, 'SUCCESS',
-                crossingTime, 25000 - (idx * fee), 25000 - ((idx + 1) * fee)
-              );
-            });
-          }
-        } catch (e) { }
-      }
-      transactions = db.prepare(sql).all(...params);
-    }
-
-    // Compute Summary Stats
+    // Compute Summary Stats on deduplicated transactions
     const totalSpent = transactions.reduce((acc, t) => acc + (Number(t.amount) || 0), 0);
     const totalTolls = transactions.length;
-    const uniqueVehicles = new Set(transactions.map(t => t.vehicle_id).filter(Boolean)).size;
+    const uniqueVehicles = new Set(transactions.map(t => normalizeVehicleReg(t.vehicle_registration_no) || t.vehicle_id).filter(Boolean)).size;
 
     // Latest wallet balance from recent debit, or default commercial wallet
     const latestTx = transactions[0];
@@ -3980,6 +4067,26 @@ app.post('/api/fastag/transactions', authenticateToken, async (req, res) => {
     const finalAmount = amount && Number(amount) > 0 ? Number(amount) : tariff.truckRate;
     const finalHighway = highway_name && highway_name.trim() !== '' ? highway_name : tariff.highway;
     const finalTime = crossing_time || new Date().toISOString().replace('T', ' ').substring(0, 19);
+
+    // Prevent duplicate manual toll bill at identical vehicle + crossing minute + plaza + amount
+    const cleanReg = normalizeVehicleReg(vehicle.registration_no);
+    const candidateSig = buildFastagSignature({
+      vehicle_registration_no: cleanReg,
+      crossing_time: finalTime,
+      amount: finalAmount,
+      toll_plaza_name: tariff.officialName
+    });
+    const existingForVeh = db.prepare(`
+      SELECT * FROM fastag_transactions
+      WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(vehicle_registration_no, '')), '-', ''), ' ', '')) = ?
+    `).all(cleanReg);
+    const dupMatch = existingForVeh.find(r => buildFastagSignature(r) === candidateSig);
+    if (dupMatch) {
+      return res.status(200).json({
+        message: 'FASTag toll transaction already recorded for this timestamp.',
+        transaction: dupMatch
+      });
+    }
 
     const txnId = fastagService.generateTransactionId(finalTime);
     const netcRef = fastagService.generateNetcReference(finalTime);

@@ -323,7 +323,11 @@ function initializeDatabase() {
     }
     db.exec(`
       UPDATE fastag_transactions 
-      SET vehicle_id = (SELECT id FROM vehicles WHERE vehicles.registration_no = fastag_transactions.vehicle_registration_no) 
+      SET vehicle_id = (
+        SELECT id FROM vehicles 
+        WHERE LOWER(TRIM(REPLACE(REPLACE(vehicles.registration_no, '-', ''), ' ', ''))) = LOWER(TRIM(REPLACE(REPLACE(fastag_transactions.vehicle_registration_no, '-', ''), ' ', '')))
+        ORDER BY id DESC LIMIT 1
+      ) 
       WHERE vehicle_id IS NULL AND vehicle_registration_no IS NOT NULL;
     `);
   } catch (e) {}
@@ -540,14 +544,116 @@ function restoreRoutesFromFile() {
   }
 }
 
+function cleanupDuplicateFastagTransactions() {
+  try {
+    const allRows = db.prepare(`
+      SELECT id, transaction_id, vehicle_id, vehicle_registration_no, route_id, toll_plaza_name, description, amount, crossing_time
+      FROM fastag_transactions
+      ORDER BY id ASC
+    `).all();
+    if (!allRows || allRows.length === 0) return;
+
+    const normReg = (r) => String(r || '').replace(/[\s-]/g, '').toUpperCase().trim();
+    const normDateTimeParts = (ts) => {
+      const s = String(ts || '').trim();
+      const ms = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/);
+      if (ms) return { dateOnly: ms[1], secondKey: `${ms[1]} ${ms[2]}`, minuteKey: `${ms[1]} ${ms[2].slice(0, 5)}` };
+      const mm = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})/);
+      if (mm) return { dateOnly: mm[1], secondKey: `${mm[1]} ${mm[2]}:00`, minuteKey: `${mm[1]} ${mm[2]}` };
+      const dOnly = s.match(/^(\d{4}-\d{2}-\d{2})/);
+      return { dateOnly: dOnly ? dOnly[1] : s.slice(0, 10), secondKey: s.slice(0, 19), minuteKey: s.slice(0, 16) };
+    };
+    const isFake = (r) => Boolean(r.route_id != null || String(r.transaction_id || '').startsWith('TXN-FTG-'));
+    const isGeneratedId = (txnId) => !txnId || txnId.startsWith('TXN-') || txnId.startsWith('IMP-');
+
+    // Identify all (vehicleReg, dateOnly) combinations that have authentic (non-fake) FASTag bills
+    const realVehicleDates = new Set();
+    for (const r of allRows) {
+      if (!isFake(r)) {
+        const reg = normReg(r.vehicle_registration_no);
+        const { dateOnly } = normDateTimeParts(r.crossing_time);
+        if (reg && dateOnly) realVehicleDates.add(`${reg}|${dateOnly}`);
+      }
+    }
+
+    // Prioritize real rows first, then fake rows, keeping only one per signature
+    const sorted = [...allRows].sort((a, b) => {
+      const aFake = isFake(a) ? 1 : 0;
+      const bFake = isFake(b) ? 1 : 0;
+      if (aFake !== bFake) return aFake - bFake;
+      const aGen = isGeneratedId(String(a.transaction_id || '')) ? 1 : 0;
+      const bGen = isGeneratedId(String(b.transaction_id || '')) ? 1 : 0;
+      if (aGen !== bGen) return aGen - bGen;
+      return a.id - b.id;
+    });
+
+    const seenTxnIds = new Set();
+    const seenSecondSigs = new Set();
+    const seenMinuteSigs = new Set();
+    const idsToDelete = [];
+
+    for (const r of sorted) {
+      const reg = normReg(r.vehicle_registration_no);
+      const { dateOnly, secondKey, minuteKey } = normDateTimeParts(r.crossing_time);
+
+      if (isFake(r) && reg && dateOnly && realVehicleDates.has(`${reg}|${dateOnly}`)) {
+        idsToDelete.push(r.id);
+        continue;
+      }
+
+      const txnKey = String(r.transaction_id || '').trim().split('.')[0];
+      if (txnKey && seenTxnIds.has(txnKey)) {
+        idsToDelete.push(r.id);
+        continue;
+      }
+
+      const cleanPlaza = String(r.description || r.toll_plaza_name || '')
+        .toLowerCase()
+        .replace(/^fastag toll payment at\s+/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const amtKey = Math.round(Math.abs(Number(r.amount || 0)) * 100);
+      const secondSig = `${reg}|${secondKey}|${amtKey}|${cleanPlaza}`;
+      const minuteSig = `${reg}|${minuteKey}|${amtKey}|${cleanPlaza}`;
+
+      // Only collapse identical second-level timestamps OR generated-ID rows colliding on the same minute
+      if (reg && secondKey && seenSecondSigs.has(secondSig)) {
+        idsToDelete.push(r.id);
+        continue;
+      }
+      if (reg && minuteKey && isGeneratedId(txnKey) && seenMinuteSigs.has(minuteSig)) {
+        idsToDelete.push(r.id);
+        continue;
+      }
+
+      if (txnKey) seenTxnIds.add(txnKey);
+      if (reg && secondKey) seenSecondSigs.add(secondSig);
+      if (reg && minuteKey) seenMinuteSigs.add(minuteSig);
+    }
+
+    if (idsToDelete.length > 0) {
+      const delStmt = db.prepare('DELETE FROM fastag_transactions WHERE id = ?');
+      const delTx = db.transaction((ids) => {
+        for (const id of ids) delStmt.run(id);
+      });
+      delTx(idsToDelete);
+      console.log(`[Database] Cleaned up ${idsToDelete.length} duplicate/fake FASTag transaction row(s).`);
+    }
+  } catch (e) {
+    console.warn('[Database FASTag Cleanup Warning]:', e.message);
+  }
+}
+
 initializeDatabase();
 seedData();
 restoreRoutesFromFile();
 healAndLinkRoutes();
+cleanupDuplicateFastagTransactions();
 backupRoutesToFile();
 
 db.backupRoutesToFile = backupRoutesToFile;
 db.restoreRoutesFromFile = restoreRoutesFromFile;
 db.healAndLinkRoutes = healAndLinkRoutes;
+db.cleanupDuplicateFastagTransactions = cleanupDuplicateFastagTransactions;
 
 module.exports = db;
