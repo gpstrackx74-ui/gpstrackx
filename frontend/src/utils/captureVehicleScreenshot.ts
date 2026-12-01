@@ -19,6 +19,7 @@ export interface ScreenshotSaveResult {
   fileName: string;
   savedToFolder: boolean;
   folderName?: string;
+  cancelled?: boolean;
 }
 
 // IndexedDB helper to persist chosen Desktop / screenshot directory handle across clicks & reloads
@@ -361,74 +362,178 @@ async function renderMapSnapshotDataUrl(opts: VehicleScreenshotOptions): Promise
   return canvas.toDataURL('image/png');
 }
 
-async function savePngToLocalScreenshotFolder(
-  blob: Blob,
-  fileName: string
-): Promise<ScreenshotSaveResult> {
+function normalizePngFileName(rawName: string, fallbackName: string): string {
+  const cleaned = String(rawName || '')
+    .trim()
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+  if (!cleaned) return fallbackName;
+  return /\.png$/i.test(cleaned) ? cleaned : `${cleaned}.png`;
+}
+
+function buildDefaultScreenshotFileName(registrationNo: string): string {
+  const cleanReg = String(registrationNo || 'VEHICLE').replace(/[^A-Za-z0-9_-]/g, '');
+  const now = new Date();
+  const stamp = [
+    String(now.getDate()).padStart(2, '0'),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    now.getFullYear(),
+    '_',
+    String(now.getHours()).padStart(2, '0'),
+    String(now.getMinutes()).padStart(2, '0'),
+    String(now.getSeconds()).padStart(2, '0')
+  ].join('');
+  return `${cleanReg}_${stamp}.png`;
+}
+
+interface PreparedSaveTarget {
+  fileHandle?: any;
+  dirHandle?: any;
+  fileName: string;
+  folderName?: string;
+  cancelled?: boolean;
+}
+
+/**
+ * Opens folder selection ONLY once (on first ever capture) to remember Desktop/screenshot,
+ * then opens the Save File dialog every time directly inside that saved folder so the user
+ * can type any screenshot filename and save directly to it.
+ */
+async function prepareScreenshotSaveTarget(defaultFileName: string): Promise<PreparedSaveTarget> {
   const win = window as any;
+  let dirHandle = await getSavedDirHandle();
 
-  // Use File System Access API (Chrome / Edge Desktop) so screenshots go straight into Desktop/screenshot
-  if (typeof win.showDirectoryPicker === 'function') {
+  // First time only: pick Desktop / parent folder and save its "screenshot" handle in IndexedDB
+  if (!dirHandle && typeof win.showDirectoryPicker === 'function') {
     try {
-      let dirHandle = await getSavedDirHandle();
+      const pickedHandle = await win.showDirectoryPicker({
+        id: 'gpstrackx-screenshot-dir',
+        mode: 'readwrite',
+        startIn: 'desktop'
+      });
 
-      if (dirHandle) {
-        const perm = await dirHandle.queryPermission({ mode: 'readwrite' });
-        if (perm !== 'granted') {
-          const reqPerm = await dirHandle.requestPermission({ mode: 'readwrite' });
-          if (reqPerm !== 'granted') {
-            dirHandle = null;
-          }
-        }
-      }
+      dirHandle =
+        pickedHandle.name.toLowerCase() === 'screenshot'
+          ? pickedHandle
+          : await pickedHandle.getDirectoryHandle('screenshot', { create: true });
 
-      if (!dirHandle) {
-        const pickedHandle = await win.showDirectoryPicker({
-          id: 'gpstrackx-screenshot-dir',
-          mode: 'readwrite',
-          startIn: 'desktop'
-        });
-
-        // If user selected Desktop (or parent folder), auto-create/use "screenshot" subfolder
-        dirHandle =
-          pickedHandle.name.toLowerCase() === 'screenshot'
-            ? pickedHandle
-            : await pickedHandle.getDirectoryHandle('screenshot', { create: true });
-
-        await saveDirHandle(dirHandle);
-      }
-
-      const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
-      const writable = await fileHandle.createWritable();
-      await writable.write(blob);
-      await writable.close();
-
-      return {
-        fileName,
-        savedToFolder: true,
-        folderName: dirHandle.name || 'screenshot'
-      };
+      await saveDirHandle(dirHandle);
     } catch (err: any) {
-      // If user clicked Cancel on picker, don't silently fail — fall back to browser download only if not explicitly aborted, or download directly
       if (err?.name === 'AbortError') {
-        throw new Error('Folder selection cancelled. Click Screenshot again to select Desktop folder.');
+        return { fileName: defaultFileName, cancelled: true };
       }
-      // Fall through to standard download for permission/security edge cases
     }
   }
 
-  // Fallback: instant browser download
+  // Always open Save File dialog pre-targeted at the remembered folder so user can enter file name
+  if (typeof win.showSaveFilePicker === 'function') {
+    const pickerTypes = [
+      {
+        description: 'PNG Image',
+        accept: { 'image/png': ['.png'] }
+      }
+    ];
+    try {
+      const fileHandle = await win.showSaveFilePicker({
+        id: 'gpstrackx-screenshot-file',
+        startIn: dirHandle || 'desktop',
+        suggestedName: defaultFileName,
+        types: pickerTypes
+      });
+      return {
+        fileHandle,
+        dirHandle,
+        fileName: fileHandle.name || defaultFileName,
+        folderName: dirHandle?.name || 'screenshot'
+      };
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return { fileName: defaultFileName, cancelled: true };
+      }
+      // If startIn handle was deleted/unavailable, retry with desktop startIn
+      if (dirHandle && err?.name !== 'NotAllowedError' && err?.name !== 'SecurityError') {
+        try {
+          const fileHandle = await win.showSaveFilePicker({
+            id: 'gpstrackx-screenshot-file',
+            startIn: 'desktop',
+            suggestedName: defaultFileName,
+            types: pickerTypes
+          });
+          return {
+            fileHandle,
+            fileName: fileHandle.name || defaultFileName,
+            folderName: 'screenshot'
+          };
+        } catch (retryErr: any) {
+          if (retryErr?.name === 'AbortError') {
+            return { fileName: defaultFileName, cancelled: true };
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback (e.g. right after first-time directory picker consumes activation, or non-Chromium browsers)
+  const entered = window.prompt('Enter screenshot file name:', defaultFileName);
+  if (entered === null) {
+    return { fileName: defaultFileName, cancelled: true };
+  }
+  const chosenFileName = normalizePngFileName(entered, defaultFileName);
+
+  if (dirHandle) {
+    try {
+      const perm = await dirHandle.queryPermission({ mode: 'readwrite' });
+      const granted = perm === 'granted' || (await dirHandle.requestPermission({ mode: 'readwrite' })) === 'granted';
+      if (granted) {
+        return {
+          dirHandle,
+          fileName: chosenFileName,
+          folderName: dirHandle.name || 'screenshot'
+        };
+      }
+    } catch {
+      // Fall back to standard browser download below
+    }
+  }
+
+  return { fileName: chosenFileName };
+}
+
+async function writeBlobToTarget(blob: Blob, target: PreparedSaveTarget): Promise<ScreenshotSaveResult> {
+  if (target.fileHandle) {
+    const writable = await target.fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return {
+      fileName: target.fileHandle.name || target.fileName,
+      savedToFolder: true,
+      folderName: target.folderName || 'screenshot'
+    };
+  }
+
+  if (target.dirHandle) {
+    const fileHandle = await target.dirHandle.getFileHandle(target.fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(blob);
+    await writable.close();
+    return {
+      fileName: target.fileName,
+      savedToFolder: true,
+      folderName: target.folderName || target.dirHandle.name || 'screenshot'
+    };
+  }
+
+  // Standard browser download fallback
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = fileName;
+  a.download = target.fileName;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 
   return {
-    fileName,
+    fileName: target.fileName,
     savedToFolder: false
   };
 }
@@ -436,11 +541,21 @@ async function savePngToLocalScreenshotFolder(
 /**
  * Captures the full Vehicle Tracking telemetry + filter + playback + map view at full 1260px
  * desktop resolution (100% original readable font sizes, never shrunk/zoomed out) and saves
- * directly into the user's Desktop/screenshot folder.
+ * using the remembered Desktop/screenshot folder with a user-entered filename.
  */
 export async function captureAndSaveVehicleScreenshot(
   opts: VehicleScreenshotOptions
 ): Promise<ScreenshotSaveResult> {
+  const defaultFileName = buildDefaultScreenshotFileName(opts.registrationNo);
+  const saveTarget = await prepareScreenshotSaveTarget(defaultFileName);
+  if (saveTarget.cancelled) {
+    return {
+      fileName: defaultFileName,
+      savedToFolder: false,
+      cancelled: true
+    };
+  }
+
   const mapSnapshotUrl = await renderMapSnapshotDataUrl(opts);
 
   const canvas = await html2canvas(opts.containerEl, {
@@ -488,18 +603,5 @@ export async function captureAndSaveVehicleScreenshot(
     }, 'image/png');
   });
 
-  const cleanReg = String(opts.registrationNo || 'VEHICLE').replace(/[^A-Za-z0-9_-]/g, '');
-  const now = new Date();
-  const stamp = [
-    String(now.getDate()).padStart(2, '0'),
-    String(now.getMonth() + 1).padStart(2, '0'),
-    now.getFullYear(),
-    '_',
-    String(now.getHours()).padStart(2, '0'),
-    String(now.getMinutes()).padStart(2, '0'),
-    String(now.getSeconds()).padStart(2, '0')
-  ].join('');
-  const fileName = `${cleanReg}_${stamp}.png`;
-
-  return await savePngToLocalScreenshotFolder(blob, fileName);
+  return await writeBlobToTarget(blob, saveTarget);
 }

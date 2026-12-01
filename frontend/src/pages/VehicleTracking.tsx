@@ -617,6 +617,10 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
         zoom: activeRoute ? (hideRouteLine ? 11 : 8) : 13
       });
 
+      if (res.cancelled) {
+        return;
+      }
+
       setScreenshotToast({
         text: res.savedToFolder
           ? `Screenshot saved to ${res.folderName || 'screenshot'}/${res.fileName}`
