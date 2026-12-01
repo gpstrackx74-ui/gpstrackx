@@ -1055,20 +1055,6 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 shrink-0">
-            {isAdmin && (
-              <button
-                type="button"
-                data-screenshot-hide="true"
-                onClick={handleTakeScreenshot}
-                disabled={isCapturingScreenshot}
-                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-xs transition cursor-pointer whitespace-nowrap flex items-center gap-1.5 disabled:opacity-60"
-                title="Capture full-size screenshot & save to Desktop/screenshot folder"
-              >
-                <Camera className={`w-3.5 h-3.5 text-emerald-400 ${isCapturingScreenshot ? 'animate-pulse' : ''}`} />
-                <span>{isCapturingScreenshot ? 'Capturing...' : 'Screenshot'}</span>
-              </button>
-            )}
-
             {isAdmin && onPlanRoute && (
               <button
                 type="button"
@@ -1209,48 +1195,19 @@ export const VehicleTracking: React.FC<VehicleTrackingProps> = ({
                 30 Days
               </button>
             </div>
-
-            {/* Same Date Multiple Trips Quick Switcher */}
-            {tripsOnSelectedDate.length > 1 && (
-              <div className="flex items-center gap-1.5 flex-wrap pl-2 border-l border-slate-200">
-                <span className="text-[11px] font-bold text-slate-600 flex items-center gap-1">
-                  <Clock className="w-3.5 h-3.5 text-[#E60012]" />
-                  <span>Trips ({tripsOnSelectedDate.length}):</span>
-                </span>
-                {tripsOnSelectedDate.map((tr: any, idx: number) => {
-                  const isCurrent = activeRoute && String(activeRoute.id) === String(tr.id);
-                  const s12 = formatTimeTo12Hour(tr.start_trip_time) || tr.start_trip_time || '08:00 AM';
-                  const e12 = formatTimeTo12Hour(tr.end_trip_time) || tr.end_trip_time || '06:00 PM';
-                  return (
-                    <button
-                      key={tr.id}
-                      type="button"
-                      onClick={() => selectTrip(tr)}
-                      className={`px-2.5 py-1 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer shadow-2xs ${
-                        isCurrent
-                          ? 'bg-[#E60012] text-white shadow-xs font-black'
-                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-                      }`}
-                      title={`Switch to Trip #${idx + 1} (${s12} to ${e12})`}
-                    >
-                      <span>Trip #{idx + 1}</span>
-                      <span className={`font-mono text-[10px] ${isCurrent ? 'text-white/90' : 'text-slate-500'}`}>({s12} → {e12})</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
           </div>
 
           {isAdmin && (
-            <div data-screenshot-hide="true" className="flex items-center gap-2 self-end lg:self-auto text-xs">
+            <div data-screenshot-hide="true" className="flex items-center gap-2 self-end lg:self-auto text-xs shrink-0">
               <button
                 type="button"
-                onClick={() => alert('Exporting PDF Telemetry Report...')}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-50 hover:text-[#0F172A] text-slate-700 font-bold rounded-xl border border-slate-200 transition cursor-pointer shadow-2xs"
+                onClick={handleTakeScreenshot}
+                disabled={isCapturingScreenshot}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl transition cursor-pointer shadow-xs whitespace-nowrap disabled:opacity-60"
+                title="Capture full-size screenshot & save to Desktop/screenshot folder"
               >
-                <Download className="w-3.5 h-3.5 text-[#0F172A]" />
-                <span>Export PDF</span>
+                <Camera className={`w-3.5 h-3.5 text-emerald-400 ${isCapturingScreenshot ? 'animate-pulse' : ''}`} />
+                <span>{isCapturingScreenshot ? 'Capturing...' : 'Screenshot'}</span>
               </button>
             </div>
           )}
