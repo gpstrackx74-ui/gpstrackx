@@ -34,7 +34,8 @@ if (POSTHOG_PROJECT_TOKEN) {
         'deployment.environment': process.env.NODE_ENV || 'production',
       }),
       processors: [
-        new BatchLogRecordProcessor(exporter, {
+        new BatchLogRecordProcessor({
+          exporter,
           scheduledDelayMillis: 3000,
           maxExportBatchSize: 50,
         }),
