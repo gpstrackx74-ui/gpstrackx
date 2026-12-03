@@ -11,6 +11,9 @@ const supabaseService = require('./supabaseService');
 const smsService = require('./smsService');
 const { createHardwareGpsRouter } = require('./hardwareGpsRouter');
 const { startGpsHardwareServer } = require('./gpsHardwareServer');
+const posthogLogger = require('./posthogLogger');
+
+posthogLogger.installConsoleHooks();
 
 const path = require('path');
 const crypto = require('crypto');
@@ -23,6 +26,7 @@ app.use(compression());
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+posthogLogger.attachPostHogMiddleware(app);
 
 // Serve static frontend files if built
 const fs = require('fs');
@@ -4534,6 +4538,9 @@ setInterval(() => {
   }
 }, 15000); // update every 15 seconds
 
+// PostHog unhandled Express error handler (must be before catch-all / fallback)
+posthogLogger.attachPostHogErrorHandler(app);
+
 // SPA Catch-all: send index.html if frontend dist exists
 app.use((req, res, next) => {
   if (req.path.startsWith('/api')) {
@@ -4550,8 +4557,9 @@ app.use((req, res, next) => {
 });
 
 // Start Server - bind to 0.0.0.0 for Cloud containers (Render / Railway)
-app.listen(PORT, '0.0.0.0', async () => {
+const server = app.listen(PORT, '0.0.0.0', async () => {
   console.log(`[GpsTrackX Server] Running on http://0.0.0.0:${PORT}`);
+  posthogLogger.emitLog('info', `GpsTrackX Backend started on port ${PORT}`, { port: PORT });
   // Hydrate persistent cloud data from Supabase into SQLite on boot
   try {
     await supabaseService.syncFromSupabaseToSqlite(db);
@@ -4559,3 +4567,11 @@ app.listen(PORT, '0.0.0.0', async () => {
     console.error('[Startup Hydration Warning]:', err.message);
   }
 });
+
+const handleShutdown = async (signal) => {
+  posthogLogger.emitLog('info', `GpsTrackX Backend shutting down (${signal})`, { signal });
+  await posthogLogger.shutdownPostHog();
+  server.close(() => process.exit(0));
+};
+process.on('SIGINT', () => handleShutdown('SIGINT'));
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));

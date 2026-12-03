@@ -1,5 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertCircle, RotateCcw } from 'lucide-react';
+import { captureFrontendError } from '../lib/posthog';
 
 interface Props {
   children: ReactNode;
@@ -24,6 +25,10 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('ErrorBoundary caught error:', error, errorInfo);
+    captureFrontendError(error, {
+      componentStack: errorInfo.componentStack,
+      boundaryTitle: this.props.title || 'Map View Rendering Error',
+    });
   }
 
   private handleReset = () => {

@@ -1,3 +1,5 @@
+import { captureFrontendError, trackEvent } from '../lib/posthog';
+
 const API_BASE = (
   import.meta.env.VITE_API_URL 
     ? String(import.meta.env.VITE_API_URL).replace(/\/$/, '') 
@@ -100,7 +102,19 @@ export async function apiRequest<T = any>(endpoint: string, options: ApiRequestO
       const data = await response.json().catch(() => null);
 
       if (!response.ok) {
-        throw new Error(data?.error || `Request failed with status ${response.status}`);
+        const errMsg = data?.error || `Request failed with status ${response.status}`;
+        const err = new Error(errMsg) as Error & { __reported?: boolean };
+        err.__reported = true;
+        trackEvent('api_request_failed', {
+          endpoint,
+          method,
+          status: response.status,
+          error_message: errMsg,
+        });
+        if (response.status >= 500) {
+          captureFrontendError(err, { endpoint, method, status: response.status });
+        }
+        throw err;
       }
 
       if (isMutation) {
@@ -115,7 +129,13 @@ export async function apiRequest<T = any>(endpoint: string, options: ApiRequestO
       if (err?.name === 'AbortError' || signal?.aborted) {
         const reason = (signal as any)?.reason;
         const msg = reason?.message || (typeof reason === 'string' ? reason : null);
-        throw new Error(msg || 'Request timed out. Please check your internet connection and try again.');
+        const timeoutErr = new Error(msg || 'Request timed out. Please check your internet connection and try again.');
+        trackEvent('api_request_timeout', { endpoint, method, timeout_ms: timeoutMs });
+        captureFrontendError(timeoutErr, { endpoint, method, timeout_ms: timeoutMs });
+        throw timeoutErr;
+      }
+      if (!err?.__reported && err?.message !== 'Unauthorized') {
+        captureFrontendError(err, { endpoint, method, type: 'network_error' });
       }
       throw err;
     } finally {

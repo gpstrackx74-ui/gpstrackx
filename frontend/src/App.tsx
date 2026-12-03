@@ -6,6 +6,7 @@ import { LandingPage } from './pages/LandingPage';
 import { AuthPage } from './pages/AuthPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { checkAndApplyPendingSearch } from './utils/searchHighlighter';
+import { trackEvent } from './lib/posthog';
 
 const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m.Dashboard })));
 const Vehicles = lazy(() => import('./pages/Vehicles').then(m => ({ default: m.Vehicles })));
@@ -77,6 +78,12 @@ const AppContent: React.FC = () => {
   useEffect(() => {
     checkAndApplyPendingSearch();
   }, [currentTab, selectedVehicleId, adminMapViewVehicleId]);
+
+  useEffect(() => {
+    if (user?.id) {
+      trackEvent('tab_viewed', { tab: currentTab, role: user.role });
+    }
+  }, [user?.id, user?.role, currentTab]);
 
   const [authView, setAuthView] = useState<'landing' | 'login'>('landing');
 

@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { User } from '../types';
 import { api, getAuthToken, setAuthToken, removeAuthToken } from '../api/client';
+import { identifyPostHogUser, resetPostHogUser, trackEvent } from '../lib/posthog';
 
 interface AuthContextType {
   user: User | null;
@@ -104,6 +105,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   useEffect(() => {
+    if (user?.id) {
+      identifyPostHogUser(user);
+    }
+  }, [user]);
+
+  useEffect(() => {
     fetchCurrentUser();
 
     const handleUnauthorized = () => {
@@ -114,6 +121,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     window.addEventListener('gpstrackx_unauthorized', handleUnauthorized);
     return () => window.removeEventListener('gpstrackx_unauthorized', handleUnauthorized);
   }, []);
+
+  const completeAuthSession = (authUser: User, eventName: 'user_signed_in' | 'user_registered', method: string) => {
+    setUser(authUser);
+    identifyPostHogUser(authUser);
+    trackEvent(eventName, { method, role: authUser?.role });
+  };
 
   const login = async (identifier: string, password: string, onBeforeTransition?: (user: User) => Promise<void>) => {
     setLoading(true);
@@ -128,7 +141,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           await onBeforeTransition(res.user);
         } catch (_) {}
       }
-      setUser(res.user);
+      completeAuthSession(res.user, 'user_signed_in', 'password');
     } finally {
       setLoading(false);
     }
@@ -142,7 +155,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         localStorage.setItem('gpstrackx_user', JSON.stringify(res.user));
       } catch (_) {}
-      setUser(res.user);
+      completeAuthSession(res.user, 'user_signed_in', 'otp');
     } finally {
       setLoading(false);
     }
@@ -164,7 +177,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           await onBeforeTransition(res.user);
         } catch (_) {}
       }
-      setUser(res.user);
+      completeAuthSession(res.user, 'user_registered', 'register');
     } finally {
       setLoading(false);
     }
@@ -179,13 +192,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         localStorage.setItem('gpstrackx_user', JSON.stringify(res.user));
       } catch (_) {}
-      setUser(res.user);
+      completeAuthSession(res.user, 'user_signed_in', 'quick_switch');
     } finally {
       setLoading(false);
     }
   };
 
   const logout = () => {
+    trackEvent('user_signed_out');
+    resetPostHogUser();
     removeAuthToken();
     try {
       localStorage.removeItem('gpstrackx_user');
