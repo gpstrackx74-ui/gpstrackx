@@ -488,6 +488,32 @@ function healAndLinkRoutes() {
       WHERE vehicle_registration_no IS NOT NULL 
         AND (vehicle_id IS NULL OR vehicle_id NOT IN (SELECT id FROM vehicles));
     `);
+
+    // 3. Heal broken assigned_user_id and vehicle_allocations foreign keys so route saves never throw FOREIGN KEY constraint failed
+    try {
+      db.exec(`
+        UPDATE vehicles
+        SET assigned_user_id = (
+          SELECT u.id FROM users u
+          WHERE vehicles.owner_name IS NOT NULL
+            AND (LOWER(TRIM(u.name)) = LOWER(TRIM(vehicles.owner_name)) OR LOWER(TRIM(u.company_name)) = LOWER(TRIM(vehicles.owner_name)))
+          LIMIT 1
+        )
+        WHERE assigned_user_id IS NOT NULL
+          AND assigned_user_id NOT IN (SELECT id FROM users);
+
+        DELETE FROM vehicle_allocations
+        WHERE vehicle_id NOT IN (SELECT id FROM vehicles)
+           OR user_id NOT IN (SELECT id FROM users);
+
+        UPDATE vehicle_allocations
+        SET allocated_by = NULL
+        WHERE allocated_by IS NOT NULL
+          AND allocated_by NOT IN (SELECT id FROM users);
+      `);
+    } catch (fkErr) {
+      console.warn('[Database] Foreign key healing warning:', fkErr.message);
+    }
   } catch (e) {
     console.warn('[Database] Route healing warning:', e.message);
   }

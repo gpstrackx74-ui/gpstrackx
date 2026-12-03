@@ -3217,7 +3217,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
         for (const [vId, vTrips] of vehicleTripsMap.entries()) {
           const updatedVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vId);
           if (updatedVehicle) {
-            await supabaseService.syncVehicle(updatedVehicle);
+            await supabaseService.syncVehicle(updatedVehicle, db);
             try {
               await supabaseService.query(
                 'UPDATE routes SET is_active = 0 WHERE vehicle_id = $1 OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM($2)))',
@@ -3301,9 +3301,12 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
   const polylineStr = typeof overview_polyline === 'string' ? overview_polyline : JSON.stringify(overview_polyline || []);
 
   const saveTx = db.transaction(() => {
-    // If admin explicitly allots this vehicle to a specific driver/user, update vehicle assignment
+    // If admin explicitly allots this vehicle to a specific driver/user, verify user exists before updating FK
     if (assigned_user_id) {
-      db.prepare('UPDATE vehicles SET assigned_user_id = ? WHERE id = ?').run(parseInt(assigned_user_id), vehicle_id);
+      const validAssignedUser = db.prepare('SELECT id FROM users WHERE id = ?').get(parseInt(assigned_user_id));
+      if (validAssignedUser) {
+        db.prepare('UPDATE vehicles SET assigned_user_id = ? WHERE id = ?').run(validAssignedUser.id, vehicle_id);
+      }
     }
 
     // Deactivate previous active routes for this vehicle (by vehicle_id or registration number)
@@ -3417,7 +3420,15 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
       waypoints.forEach((w, idx) => {
-        stopStmt.run(routeId, idx + 1, w.name, w.address || '', w.lat, w.lng, w.duration || 15);
+        stopStmt.run(
+          routeId,
+          idx + 1,
+          w.name || `Stoppage #${idx + 1}`,
+          w.address || '',
+          Number(w.lat) || 0,
+          Number(w.lng) || 0,
+          Number(w.duration ?? w.stop_duration_mins) || 15
+        );
       });
     }
 
@@ -3427,8 +3438,15 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         INSERT INTO manual_toll_gates (route_id, name, lat, lng, charges, toll_type)
         VALUES (?, ?, ?, ?, ?, ?)
       `);
-      toll_gates.forEach(t => {
-        manualStmt.run(routeId, t.name, t.lat, t.lng, t.charges || 0, t.toll_type || 'FASTag ETC');
+      toll_gates.forEach((t, idx) => {
+        manualStmt.run(
+          routeId,
+          t.name || `Toll Plaza #${idx + 1}`,
+          Number(t.lat) || 0,
+          Number(t.lng) || 0,
+          Number(t.charges) || 0,
+          t.toll_type || 'FASTag ETC'
+        );
       });
     }
 
@@ -3470,7 +3488,7 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
     if (targetVehicle) {
       // 1. Sync vehicle to cloud database FIRST so foreign keys exist
       try {
-        await supabaseService.syncVehicle(targetVehicle);
+        await supabaseService.syncVehicle(targetVehicle, db);
       } catch (e) { }
     }
 
@@ -3486,19 +3504,32 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
       await supabaseService.syncRoute(savedRoute);
 
       if (targetVehicle) {
-        supabaseService.syncVehicle(targetVehicle);
+        await supabaseService.syncVehicle(targetVehicle, db);
 
-        const assignedUserId = assigned_user_id ? parseInt(assigned_user_id) : targetVehicle.assigned_user_id;
-        if (assignedUserId) {
-          db.prepare(`
-            INSERT INTO vehicle_allocations (vehicle_id, user_id, allocated_by, route_id, allocation_status, notes)
-            VALUES (?, ?, ?, ?, 'ACTIVE', 'Admin allocated vehicle and route corridor')
-          `).run(vehicle_id, assignedUserId, req.user.id, newRouteId);
+        const rawAssignedUserId = assigned_user_id ? parseInt(assigned_user_id) : targetVehicle.assigned_user_id;
+        const validUserRow = rawAssignedUserId ? db.prepare('SELECT id, phone, email FROM users WHERE id = ?').get(rawAssignedUserId) : null;
+        if (validUserRow) {
+          const adminRow = req.user?.id
+            ? (db.prepare('SELECT id FROM users WHERE id = ?').get(req.user.id) || db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get())
+            : db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get();
+          const allocatedById = adminRow ? adminRow.id : null;
 
-          supabaseService.syncVehicleAllocation({
-            vehicle_id,
-            user_id: assignedUserId,
-            allocated_by: req.user.id,
+          try {
+            db.prepare(`
+              INSERT INTO vehicle_allocations (vehicle_id, user_id, allocated_by, route_id, allocation_status, notes)
+              VALUES (?, ?, ?, ?, 'ACTIVE', 'Admin allocated vehicle and route corridor')
+            `).run(targetVehicle.id, validUserRow.id, allocatedById, newRouteId);
+          } catch (allocErr) {
+            console.warn('[Route Save] Allocation insert skipped:', allocErr.message);
+          }
+
+          await supabaseService.syncVehicleAllocation({
+            vehicle_id: targetVehicle.id,
+            user_id: validUserRow.id,
+            registration_no: targetVehicle.registration_no,
+            user_phone: validUserRow.phone,
+            user_email: validUserRow.email,
+            allocated_by: allocatedById,
             route_id: newRouteId,
             allocation_status: 'ACTIVE',
             notes: 'Admin allocated vehicle and route corridor'
