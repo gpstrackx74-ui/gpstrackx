@@ -2091,6 +2091,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
       if (finalRoutes.length > 0) {
         setRoutes(finalRoutes);
         setSelectedRouteId(finalRoutes[0].id);
+        setIsDraggableRoute(true);
         if (finalRoutes[0].timeMinutes) {
           setTravelHours(Math.floor(finalRoutes[0].timeMinutes / 60));
           setTravelMinutes(finalRoutes[0].timeMinutes % 60);

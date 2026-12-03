@@ -205,6 +205,8 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
   const overlayRef = useRef<any>(null);
   const streetViewServiceRef = useRef<any>(null);
   const droppedPegmanMarkerRef = useRef<any>(null);
+  const skipNextOverlayRebuildRef = useRef<boolean>(false);
+  const activeGlowRef = useRef<any>(null);
 
   // Street View States (Pegman Drag & Drop / Direct Click)
   const [isStreetViewActive, setIsStreetViewActive] = useState<boolean>(false);
@@ -247,8 +249,8 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
     const parkKey = (parkingPoints || []).map(p => p && p.lat ? `${p.id || p.name || ''}_${Number(p.lat).toFixed(4)}_${Number(p.lng).toFixed(4)}` : '').join('|');
     const wayKey = (customWaypoints || []).map(w => w && w.lat ? `${Number(w.lat).toFixed(4)}_${Number(w.lng).toFixed(4)}` : '').join('|');
     const searchKey = searchLocation && searchLocation.lat ? `${Number(searchLocation.lat).toFixed(4)}_${Number(searchLocation.lng).toFixed(4)}` : 'none';
-    return `${selectedRouteId || ''}::${rIds}::${sKey}::${eKey}::${stopKey}::${tollKey}::${parkKey}::${wayKey}::${searchKey}::${isManualDrawing}::${isTrimMode}::${showBreadcrumbs}::${cutStartIndex}::${cutEndIndex}::${trimSubMode}`;
-  }, [routes, selectedRouteId, startPoint, endPoint, stoppages, tollGates, parkingPoints, customWaypoints, searchLocation, isManualDrawing, isTrimMode, showBreadcrumbs, cutStartIndex, cutEndIndex, trimSubMode]);
+    return `${selectedRouteId || ''}::${rIds}::${sKey}::${eKey}::${stopKey}::${tollKey}::${parkKey}::${wayKey}::${searchKey}::${isManualDrawing}::${isDraggableRoute}::${hideEditTools}::${isTrimMode}::${showBreadcrumbs}::${cutStartIndex}::${cutEndIndex}::${trimSubMode}`;
+  }, [routes, selectedRouteId, startPoint, endPoint, stoppages, tollGates, parkingPoints, customWaypoints, searchLocation, isManualDrawing, isDraggableRoute, hideEditTools, isTrimMode, showBreadcrumbs, cutStartIndex, cutEndIndex, trimSubMode]);
 
   // Zoom handlers
   const handleZoomIn = () => {
@@ -797,7 +799,13 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
     const map = mapInstanceRef.current;
     if (!map || !(window as any).google?.maps) return;
 
+    if (skipNextOverlayRebuildRef.current) {
+      skipNextOverlayRebuildRef.current = false;
+      return;
+    }
+
     clearOverlays();
+    activeGlowRef.current = null;
     const bounds = new google.maps.LatLngBounds();
     let hasPoints = false;
 
@@ -839,6 +847,7 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
           zIndex: 10
         });
         polylinesRef.current.push(glow);
+        activeGlowRef.current = glow;
       }
 
       const polyline = new google.maps.Polyline({
@@ -859,6 +868,10 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
         const onPathChange = () => {
           if (dragDebounceTimer) clearTimeout(dragDebounceTimer);
           dragDebounceTimer = setTimeout(() => {
+            const pathArray = mvcPath.getArray();
+            if (activeGlowRef.current) {
+              try { activeGlowRef.current.setPath(pathArray); } catch (_) {}
+            }
             const updatedCoords: [number, number][] = [];
             const count = mvcPath.getLength();
             for (let i = 0; i < count; i++) {
@@ -868,6 +881,7 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
             const updatedDistKm = calculateCumulativeDistanceKm(updatedCoords);
             const updatedTimeMins = calculateDurationMinutes(updatedDistKm, 45);
             if (onRouteChangeRef.current) {
+              skipNextOverlayRebuildRef.current = true;
               onRouteChangeRef.current({
                 coordinates: updatedCoords,
                 distanceKm: updatedDistKm,
@@ -875,7 +889,7 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
                 summary: 'Route Modified via Map'
               });
             }
-          }, 100);
+          }, 120);
         };
 
         mvcPath.addListener('set_at', onPathChange);

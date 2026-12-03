@@ -41,6 +41,7 @@ interface LeafletRouteMapProps {
   clickMode?: 'start' | 'end' | 'stop' | 'parking' | 'toll' | 'manual-route' | 'none';
   customWaypoints?: Array<{ lat: number; lng: number; name?: string }>;
   isManualDrawing?: boolean;
+  isDraggableRoute?: boolean;
   hideEditTools?: boolean;
   hideBreadcrumbs?: boolean;
   searchLocation?: { lat: number; lng: number; name?: string; address?: string } | null;
@@ -94,6 +95,7 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
   clickMode = 'none',
   customWaypoints = EMPTY_WAYPOINTS,
   isManualDrawing = false,
+  isDraggableRoute = false,
   hideEditTools = false,
   hideBreadcrumbs = false,
   searchLocation,
@@ -125,6 +127,7 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
   const [trimSubMode, setTrimSubMode] = useState<'single' | 'range'>('single');
   const [cutStartIndex, setCutStartIndex] = useState<number | null>(null);
   const [cutEndIndex, setCutEndIndex] = useState<number | null>(null);
+  const [dragRevision, setDragRevision] = useState<number>(0);
   const [undoHistory, setUndoHistory] = useState<Array<{ coordinates: [number, number][]; distanceKm: number; timeMinutes: number }>>([]);
 
   // Street View States
@@ -395,8 +398,8 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
     const stopKey = (stoppages || []).map(s => s && s.lat ? `${s.id || s.name || ''}_${Number(s.lat).toFixed(4)}_${Number(s.lng).toFixed(4)}` : '').join('|');
     const tollKey = (tollGates || []).map(t => t && t.lat ? `${t.id || t.name || ''}_${Number(t.lat).toFixed(4)}_${Number(t.lng).toFixed(4)}_${t.charges || ''}` : '').join('|');
     const wayKey = (customWaypoints || []).map(w => w && w.lat ? `${Number(w.lat).toFixed(4)}_${Number(w.lng).toFixed(4)}` : '').join('|');
-    return `${selectedRouteId || ''}::${rIds}::${sKey}::${eKey}::${stopKey}::${tollKey}::${wayKey}::${isManualDrawing}::${isTrimMode}::${showBreadcrumbs}::${cutStartIndex}::${cutEndIndex}::${trimSubMode}`;
-  }, [routes, selectedRouteId, startPoint, endPoint, stoppages, tollGates, customWaypoints, isManualDrawing, isTrimMode, showBreadcrumbs, cutStartIndex, cutEndIndex, trimSubMode]);
+    return `${selectedRouteId || ''}::${rIds}::${sKey}::${eKey}::${stopKey}::${tollKey}::${wayKey}::${isManualDrawing}::${isDraggableRoute}::${hideEditTools}::${isTrimMode}::${showBreadcrumbs}::${cutStartIndex}::${cutEndIndex}::${trimSubMode}::${dragRevision}`;
+  }, [routes, selectedRouteId, startPoint, endPoint, stoppages, tollGates, customWaypoints, isManualDrawing, isDraggableRoute, hideEditTools, isTrimMode, showBreadcrumbs, cutStartIndex, cutEndIndex, trimSubMode, dragRevision]);
 
   // Initialize Map
   useEffect(() => {
@@ -609,10 +612,26 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
     routesToRender.forEach((route) => {
       if (!route.coordinates || route.coordinates.length < 2) return;
       const isSelected = route.id === selectedRouteId || routes.length === 1;
-      const validCoords = (route.coordinates || [])
+      const rawValidCoords = (route.coordinates || [])
         .map(c => Array.isArray(c) ? [Number(c[0]), Number(c[1])] : (c && typeof c === 'object' ? [Number((c as any).lat), Number((c as any).lng)] : null))
         .filter((c): c is [number, number] => c !== null && !isNaN(c[0]) && !isNaN(c[1]));
-      if (validCoords.length < 2) return;
+      if (rawValidCoords.length < 2) return;
+
+      // Simplify very dense polylines when interactive dragging is enabled so control vertices are easy to drag
+      let validCoords = rawValidCoords;
+      if (!hideEditTools && isDraggableRoute && isSelected && !isTrimMode && rawValidCoords.length > 45) {
+        const targetPts = 36;
+        const step = Math.ceil(rawValidCoords.length / targetPts);
+        const sampled: [number, number][] = [];
+        for (let i = 0; i < rawValidCoords.length; i += step) {
+          sampled.push(rawValidCoords[i]);
+        }
+        const lastPt = rawValidCoords[rawValidCoords.length - 1];
+        if (sampled[sampled.length - 1][0] !== lastPt[0] || sampled[sampled.length - 1][1] !== lastPt[1]) {
+          sampled.push(lastPt);
+        }
+        validCoords = sampled;
+      }
 
       const latLngs = validCoords.map(c => L.latLng(c[0], c[1]));
 
@@ -620,10 +639,11 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
         latLngs.forEach(ll => boundsPoints.push(ll));
       }
 
+      let glow: L.Polyline | null = null;
       if (isSelected) {
         const isBlue = route.color === '#1A73E8' || route.color === '#2563EB' || route.color === '#3B82F6' || !route.color;
         const glowColor = isBlue ? '#93C5FD' : '#FEE2E2';
-        const glow = L.polyline(latLngs, {
+        glow = L.polyline(latLngs, {
           color: glowColor,
           weight: 9,
           opacity: 0.6,
@@ -646,6 +666,93 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
       });
 
       polyline.addTo(group);
+
+      // Draggable Vertex & Midpoint Handles along Polyline (matches Google Maps editable polyline UX)
+      if (!hideEditTools && isDraggableRoute && isSelected && !isTrimMode && validCoords.length >= 2) {
+        const workingCoords: [number, number][] = validCoords.map(pt => [pt[0], pt[1]]);
+        const emitDraggedUpdate = () => {
+          const updatedDistKm = calculateCumulativeDistanceKm(workingCoords);
+          const updatedTimeMins = calculateDurationMinutes(updatedDistKm, 45);
+          setDragRevision(rev => rev + 1);
+          if (onRouteChangeRef.current) {
+            onRouteChangeRef.current({
+              coordinates: workingCoords.map(pt => [pt[0], pt[1]]),
+              distanceKm: updatedDistKm,
+              timeMinutes: updatedTimeMins,
+              summary: 'Route Modified via Map'
+            });
+          }
+        };
+
+        const vertexIcon = L.divIcon({
+          className: 'leaflet-route-vertex-handle',
+          html: `<div style="width:12px;height:12px;border-radius:9999px;background:#ffffff;border:2.5px solid #1A73E8;box-shadow:0 1px 4px rgba(0,0,0,0.45);cursor:grab;"></div>`,
+          iconSize: [12, 12],
+          iconAnchor: [6, 6]
+        });
+        const midpointIcon = L.divIcon({
+          className: 'leaflet-route-midpoint-handle',
+          html: `<div style="width:10px;height:10px;border-radius:9999px;background:rgba(255,255,255,0.85);border:2px solid #2563EB;box-shadow:0 1px 3px rgba(0,0,0,0.35);cursor:grab;"></div>`,
+          iconSize: [10, 10],
+          iconAnchor: [5, 5]
+        });
+
+        workingCoords.forEach((pt, idx) => {
+          const vMarker = L.marker([pt[0], pt[1]], {
+            draggable: true,
+            icon: vertexIcon,
+            zIndexOffset: 500
+          });
+          vMarker.bindTooltip('Drag point to modify route • Right-click to remove', { direction: 'top', opacity: 0.9 });
+          vMarker.on('drag', (ev: any) => {
+            const ll = ev.target.getLatLng();
+            workingCoords[idx] = [parseFloat(ll.lat.toFixed(6)), parseFloat(ll.lng.toFixed(6))];
+            const updatedLatLngs = workingCoords.map(c => L.latLng(c[0], c[1]));
+            polyline.setLatLngs(updatedLatLngs);
+            if (glow) glow.setLatLngs(updatedLatLngs);
+          });
+          vMarker.on('dragend', () => {
+            emitDraggedUpdate();
+          });
+          vMarker.on('contextmenu', () => {
+            if (workingCoords.length > 2) {
+              workingCoords.splice(idx, 1);
+              emitDraggedUpdate();
+            }
+          });
+          vMarker.addTo(group);
+
+          // Add midpoint handle between consecutive vertices to bend route into new shapes
+          if (idx < workingCoords.length - 1) {
+            const nextPt = workingCoords[idx + 1];
+            const midLat = parseFloat(((pt[0] + nextPt[0]) / 2).toFixed(6));
+            const midLng = parseFloat(((pt[1] + nextPt[1]) / 2).toFixed(6));
+            const mMarker = L.marker([midLat, midLng], {
+              draggable: true,
+              icon: midpointIcon,
+              zIndexOffset: 450
+            });
+            mMarker.bindTooltip('Drag to bend route', { direction: 'top', opacity: 0.85 });
+            let insertedIndex = -1;
+            mMarker.on('dragstart', () => {
+              insertedIndex = idx + 1;
+              workingCoords.splice(insertedIndex, 0, [midLat, midLng]);
+            });
+            mMarker.on('drag', (ev: any) => {
+              if (insertedIndex < 0) return;
+              const ll = ev.target.getLatLng();
+              workingCoords[insertedIndex] = [parseFloat(ll.lat.toFixed(6)), parseFloat(ll.lng.toFixed(6))];
+              const updatedLatLngs = workingCoords.map(c => L.latLng(c[0], c[1]));
+              polyline.setLatLngs(updatedLatLngs);
+              if (glow) glow.setLatLngs(updatedLatLngs);
+            });
+            mMarker.on('dragend', () => {
+              emitDraggedUpdate();
+            });
+            mMarker.addTo(group);
+          }
+        });
+      }
 
       // Telematic Breadcrumb Dots
       if (!hideBreadcrumbs && showBreadcrumbs && isSelected && !isTrimMode && validCoords.length > 0) {
