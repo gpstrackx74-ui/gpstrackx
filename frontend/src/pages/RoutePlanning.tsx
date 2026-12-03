@@ -101,7 +101,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     message?: string;
   } | null>(null);
 
-  // 100% Immortal & Deduplicated Saved Corridors List (1 Entry Per Route)
+  // 100% Immortal & Deduplicated Saved Corridors List (preserve every unique route name even if endpoints match)
   const uniqueSavedCorridors = useMemo(() => {
     const map = new Map<string, any>();
     for (const c of savedCorridors) {
@@ -111,25 +111,14 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
         .replace(/\r?\n/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-      const sLoc = (c.start_location_name || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-      const eLoc = (c.end_location_name || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-      const endpointKey = sLoc && eLoc ? `${sLoc}__${eLoc}` : null;
       const nameKey = cleanName.toLowerCase();
+      if (!nameKey) continue;
 
-      let alreadySeen = false;
-      for (const [key, existing] of map.entries()) {
-        const existingEndpoint = existing._endpointKey;
-        if (key === nameKey || (endpointKey && existingEndpoint === endpointKey)) {
-          alreadySeen = true;
-          if ((!existing.overview_polyline || existing.overview_polyline.length === 0) && c.overview_polyline) {
-            map.set(key, { ...c, displayName: cleanName, _endpointKey: endpointKey });
-          }
-          break;
-        }
-      }
-
-      if (!alreadySeen) {
-        map.set(nameKey, { ...c, displayName: cleanName, _endpointKey: endpointKey });
+      const existing = map.get(nameKey);
+      if (!existing) {
+        map.set(nameKey, { ...c, displayName: cleanName });
+      } else if ((!existing.overview_polyline || existing.overview_polyline.length === 0) && c.overview_polyline) {
+        map.set(nameKey, { ...c, displayName: cleanName });
       }
     }
     return Array.from(map.values());
@@ -1401,7 +1390,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     const routeName = corridorNameInput.trim() || `${startPoint.name} to ${endPoint.name}`;
     try {
       setSaving(true);
-      await api.saveCorridor({
+      const res = await api.saveCorridor({
         route_name: routeName,
         start_location_name: startPoint.name,
         start_address: startPoint.address,
@@ -1415,16 +1404,19 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
         estimated_travel_time_min: (travelHours * 60) + travelMinutes,
         overview_polyline: activeRoute?.coordinates || [],
         waypoints: stoppages,
-        toll_gates: currentTolls
+        toll_gates: currentTolls,
+        as_new: Boolean(selectedCorridorId)
       });
 
+      const savedName = res?.corridor?.route_name || routeName;
       const corridors = await api.getSavedCorridors();
       setSavedCorridors(corridors || []);
       if (corridors && corridors.length > 0) {
         try { localStorage.setItem('gpstrackx_saved_corridors', JSON.stringify(corridors)); } catch (_) {}
       }
-      setSelectedCorridorId(routeName);
-      alert(`Route "${routeName}" successfully saved to dropdown list!`);
+      setSelectedCorridorId(savedName);
+      setCorridorNameInput(savedName);
+      alert(`Route "${savedName}" successfully saved to dropdown list!`);
     } catch (err: any) {
       alert('Failed to save corridor: ' + err.message);
     } finally {
@@ -1460,7 +1452,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     const routeName = newModifiedRouteName.trim() || corridorNameInput || 'Commercial Highway Corridor';
     try {
       setSaving(true);
-      await api.saveCorridor({
+      const res = await api.saveCorridor({
         route_name: routeName,
         start_location_name: startPoint?.name || 'Origin',
         start_address: startPoint?.address || '',
@@ -1474,18 +1466,20 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
         estimated_travel_time_min: (travelHours * 60) + travelMinutes,
         overview_polyline: modifiedPolyline.length > 0 ? modifiedPolyline : (activeRoute?.coordinates || []),
         waypoints: stoppages,
-        toll_gates: currentTolls
+        toll_gates: currentTolls,
+        as_new: true
       });
 
+      const savedName = res?.corridor?.route_name || routeName;
       const corridors = await api.getSavedCorridors();
       setSavedCorridors(corridors || []);
       if (corridors && corridors.length > 0) {
         try { localStorage.setItem('gpstrackx_saved_corridors', JSON.stringify(corridors)); } catch (_) {}
       }
-      setSelectedCorridorId(routeName);
-      setCorridorNameInput(routeName);
+      setSelectedCorridorId(savedName);
+      setCorridorNameInput(savedName);
       setIsRouteModifiedByDrag(false);
-      alert(`Modified route saved as "${routeName}" in the dropdown list! Both routes are now available.`);
+      alert(`Modified route saved as "${savedName}" in the dropdown list! Both routes are now available.`);
     } catch (err: any) {
       alert('Failed to save modified route: ' + err.message);
     } finally {

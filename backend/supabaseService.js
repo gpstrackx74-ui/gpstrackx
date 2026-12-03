@@ -43,23 +43,68 @@ const supabaseService = {
     }
   },
 
-  // Sync new/updated user to Supabase
+  // Sync new/updated user to Supabase (updates in-place by old/new email or matching id without ID collisions)
   async syncUser(user) {
-    if (!pool) return;
+    if (!pool || !user || !user.email) return;
     try {
+      const cleanEmail = String(user.email).trim().toLowerCase();
+      const prevEmail = user.previousEmail ? String(user.previousEmail).trim().toLowerCase() : null;
+      const phoneVal = user.phone !== undefined && user.phone !== null && String(user.phone).trim() !== '' ? String(user.phone).trim() : null;
+
+      let existingRow = null;
+      if (prevEmail && prevEmail !== cleanEmail) {
+        const prevRes = await pool.query('SELECT id FROM users WHERE LOWER(TRIM(email)) = $1 LIMIT 1', [prevEmail]);
+        if (prevRes.rows.length > 0) existingRow = prevRes.rows[0];
+      }
+      if (!existingRow) {
+        const curRes = await pool.query('SELECT id FROM users WHERE LOWER(TRIM(email)) = $1 LIMIT 1', [cleanEmail]);
+        if (curRes.rows.length > 0) existingRow = curRes.rows[0];
+      }
+
+      if (existingRow) {
+        const upd = await pool.query(`
+          UPDATE users SET
+            name = $1,
+            email = $2,
+            password = COALESCE($3, password),
+            phone = $4,
+            role = $5,
+            status = $6,
+            company_name = COALESCE($7, company_name)
+          WHERE id = $8
+          RETURNING id
+        `, [
+          user.name,
+          cleanEmail,
+          user.password || null,
+          phoneVal,
+          user.role || 'user',
+          user.status || 'active',
+          user.company_name || null,
+          existingRow.id
+        ]);
+        console.log(`[Supabase] Updated user: ${cleanEmail} (ID: ${upd.rows[0]?.id})`);
+        return upd.rows[0]?.id;
+      }
+
       const res = await pool.query(`
         INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (email) DO UPDATE SET
           name = EXCLUDED.name,
           password = COALESCE(EXCLUDED.password, users.password),
-          phone = COALESCE(EXCLUDED.phone, users.phone),
+          phone = EXCLUDED.phone,
           role = EXCLUDED.role,
           status = EXCLUDED.status,
           company_name = COALESCE(EXCLUDED.company_name, users.company_name)
         RETURNING id
-      `, [user.name, user.email, user.password, user.phone || null, user.role || 'user', user.status || 'active', user.avatar_color || '#E60012', user.company_name || null]);
-      console.log(`[Supabase] Synced user: ${user.email} (ID: ${res.rows[0]?.id})`);
+      `, [user.name, cleanEmail, user.password, phoneVal, user.role || 'user', user.status || 'active', user.avatar_color || '#E60012', user.company_name || null]);
+
+      try {
+        await pool.query("SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(max(id), 1)) FROM users;");
+      } catch (e) { }
+
+      console.log(`[Supabase] Synced new user: ${cleanEmail} (ID: ${res.rows[0]?.id})`);
       return res.rows[0]?.id;
     } catch (err) {
       console.error('[Supabase syncUser Error]:', err.message);
@@ -131,34 +176,96 @@ const supabaseService = {
         }
       }
 
+      const cleanReg = String(v.registration_no || '').replace(/[\s-]/g, '').toUpperCase().trim();
+      const prevCleanReg = v.previousRegistrationNo ? String(v.previousRegistrationNo).replace(/[\s-]/g, '').toUpperCase().trim() : null;
+
+      // 2. Match existing vehicle in Supabase cleanly without colliding on unrelated local IDs
+      let existingVehId = null;
+      const lookupReg = prevCleanReg || cleanReg;
+      if (lookupReg) {
+        const vMatch = supabaseUserId
+          ? await pool.query(
+              "SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = $1 AND assigned_user_id = $2 ORDER BY id DESC LIMIT 1",
+              [lookupReg, supabaseUserId]
+            )
+          : await pool.query(
+              "SELECT id FROM vehicles WHERE UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = $1 AND assigned_user_id IS NULL ORDER BY id DESC LIMIT 1",
+              [lookupReg]
+            );
+        if (vMatch.rows.length > 0) {
+          existingVehId = vMatch.rows[0].id;
+        }
+      }
+      if (!existingVehId && v.id && cleanReg) {
+        const idCheck = await pool.query(
+          "SELECT id FROM vehicles WHERE id = $1 AND UPPER(REPLACE(REPLACE(TRIM(registration_no), '-', ''), ' ', '')) = $2 LIMIT 1",
+          [v.id, lookupReg || cleanReg]
+        );
+        if (idCheck.rows.length > 0) {
+          existingVehId = idCheck.rows[0].id;
+        }
+      }
+
+      if (existingVehId) {
+        const upd = await pool.query(`
+          UPDATE vehicles SET
+            registration_no = $1,
+            name_model = $2,
+            vehicle_type = $3,
+            device_id = COALESCE($4, device_id),
+            imei_number = $5,
+            chassis_number = COALESCE($6, chassis_number),
+            fuel_type = COALESCE($7, fuel_type),
+            assigned_user_id = COALESCE($8, assigned_user_id),
+            status = $9,
+            current_speed = $10,
+            max_speed_limit = $11,
+            current_lat = $12,
+            current_lng = $13,
+            odometer_km = $14,
+            axle_type = $15,
+            owner_name = COALESCE($16, owner_name),
+            total_toll_fee = GREATEST($17, total_toll_fee),
+            updated_at = CURRENT_TIMESTAMP
+          WHERE id = $18
+          RETURNING id
+        `, [
+          v.registration_no,
+          v.name_model,
+          v.vehicle_type || 'Commercial Truck (HCV / 3-Axle Truck)',
+          v.device_id || null,
+          v.imei_number || null,
+          v.chassis_number || null,
+          v.fuel_type || 'Diesel',
+          supabaseUserId,
+          v.status || 'stop',
+          v.current_speed || 0,
+          v.max_speed_limit || 80,
+          v.current_lat || 23.0125,
+          v.current_lng || 79.0841,
+          v.odometer_km || 0,
+          v.axle_type || '3-Axle Rigid',
+          v.owner_name || null,
+          v.total_toll_fee || 0,
+          existingVehId
+        ]);
+        console.log(`[Supabase Log] Updated vehicle: ${v.registration_no} (Supabase ID: ${upd.rows[0]?.id}, Assigned User ID: ${supabaseUserId})`);
+        return upd.rows[0]?.id;
+      }
+
+      // Advance sequence before inserting new vehicle so SERIAL id never collides with manually seeded IDs
+      try {
+        await pool.query("SELECT setval(pg_get_serial_sequence('vehicles', 'id'), COALESCE(max(id), 1)) FROM vehicles;");
+      } catch (e) { }
+
       const res = await pool.query(`
         INSERT INTO vehicles (
-          id, registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
+          registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
           fuel_type, assigned_user_id, status, current_speed, max_speed_limit, current_lat, current_lng,
           odometer_km, axle_type, owner_name, total_toll_fee
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-        ON CONFLICT (id) DO UPDATE SET
-          registration_no = EXCLUDED.registration_no,
-          name_model = EXCLUDED.name_model,
-          vehicle_type = EXCLUDED.vehicle_type,
-          device_id = COALESCE(EXCLUDED.device_id, vehicles.device_id),
-          imei_number = EXCLUDED.imei_number,
-          chassis_number = COALESCE(EXCLUDED.chassis_number, vehicles.chassis_number),
-          fuel_type = COALESCE(EXCLUDED.fuel_type, vehicles.fuel_type),
-          assigned_user_id = COALESCE(EXCLUDED.assigned_user_id, vehicles.assigned_user_id),
-          status = EXCLUDED.status,
-          current_speed = EXCLUDED.current_speed,
-          max_speed_limit = EXCLUDED.max_speed_limit,
-          current_lat = EXCLUDED.current_lat,
-          current_lng = EXCLUDED.current_lng,
-          odometer_km = EXCLUDED.odometer_km,
-          axle_type = EXCLUDED.axle_type,
-          owner_name = COALESCE(EXCLUDED.owner_name, vehicles.owner_name),
-          total_toll_fee = GREATEST(EXCLUDED.total_toll_fee, vehicles.total_toll_fee),
-          updated_at = CURRENT_TIMESTAMP
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         RETURNING id
       `, [
-        v.id,
         v.registration_no,
         v.name_model,
         v.vehicle_type || 'Commercial Truck (HCV / 3-Axle Truck)',
@@ -177,7 +284,7 @@ const supabaseService = {
         v.owner_name || null,
         v.total_toll_fee || 0
       ]);
-      console.log(`[Supabase Log] Synced vehicle: ${v.registration_no} (Supabase ID: ${res.rows[0]?.id}, Assigned User ID: ${supabaseUserId})`);
+      console.log(`[Supabase Log] Synced new vehicle: ${v.registration_no} (Supabase ID: ${res.rows[0]?.id}, Assigned User ID: ${supabaseUserId})`);
       return res.rows[0]?.id;
     } catch (err) {
       console.error('[Supabase syncVehicle Error]:', err.message);
@@ -653,68 +760,152 @@ const supabaseService = {
 
       console.log(`>>> [Supabase -> SQLite] Fetched cloud data in ${Date.now() - t0}ms: Users=${usersRes.rows.length}, Vehicles=${vehRes.rows.length}, FASTag=${fastagRes.rows.length}`);
 
-      // 1. Sync Users into SQLite
+      // 1. Sync Users into SQLite safely (match by email, never wipe local user IDs via INSERT OR REPLACE)
       const supabaseToLocalUserMap = new Map();
       if (usersRes.rows.length > 0) {
-        const insertUser = localDb.prepare(`
-          INSERT OR REPLACE INTO users (id, name, email, password, phone, role, status, avatar_color, company_name)
+        const findUserByEmail = localDb.prepare('SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1');
+        const findUserById = localDb.prepare('SELECT id, email FROM users WHERE id = ?');
+        const updateUserStmt = localDb.prepare(`
+          UPDATE users SET
+            name = ?, email = ?, password = COALESCE(?, password), phone = ?, role = ?, status = ?, avatar_color = ?, company_name = COALESCE(?, company_name)
+          WHERE id = ?
+        `);
+        const insertUserWithId = localDb.prepare(`
+          INSERT INTO users (id, name, email, password, phone, role, status, avatar_color, company_name)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
+        const insertUserAuto = localDb.prepare(`
+          INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
         const syncUsersTx = localDb.transaction((users) => {
           for (const u of users) {
-            insertUser.run(
-              u.id, u.name, u.email, u.password, u.phone || null,
-              u.role || 'user', u.status || 'active',
-              u.avatar_color || '#E60012', u.company_name || null
-            );
-            supabaseToLocalUserMap.set(u.id, u.id);
+            const cleanEmail = String(u.email || '').trim().toLowerCase();
+            const existingByEmail = cleanEmail ? findUserByEmail.get(cleanEmail) : null;
+            if (existingByEmail) {
+              updateUserStmt.run(
+                u.name, cleanEmail, u.password || null, u.phone || null,
+                u.role || 'user', u.status || 'active',
+                u.avatar_color || '#E60012', u.company_name || null,
+                existingByEmail.id
+              );
+              supabaseToLocalUserMap.set(u.id, existingByEmail.id);
+            } else {
+              const idOccupied = findUserById.get(u.id);
+              if (!idOccupied) {
+                insertUserWithId.run(
+                  u.id, u.name, cleanEmail, u.password, u.phone || null,
+                  u.role || 'user', u.status || 'active',
+                  u.avatar_color || '#E60012', u.company_name || null
+                );
+                supabaseToLocalUserMap.set(u.id, u.id);
+              } else {
+                const info = insertUserAuto.run(
+                  u.name, cleanEmail, u.password, u.phone || null,
+                  u.role || 'user', u.status || 'active',
+                  u.avatar_color || '#E60012', u.company_name || null
+                );
+                supabaseToLocalUserMap.set(u.id, Number(info.lastInsertRowid));
+              }
+            }
           }
         });
         syncUsersTx(usersRes.rows);
       }
 
-      // 2. Sync Vehicles into SQLite (Atomic transaction, 0 network roundtrips)
+      // 2. Sync Vehicles into SQLite safely (match by registration_no + user, never overwrite unrelated local vehicles on ID conflict)
+      const normReg = (r) => String(r || '').replace(/[\s-]/g, '').toUpperCase().trim();
+      const supabaseToLocalVehMap = new Map();
       if (vehRes.rows.length > 0) {
-        const upsertVeh = localDb.prepare(`
+        const localVehById = new Map();
+        const localVehByRegUser = new Map();
+        for (const lv of localDb.prepare('SELECT id, registration_no, assigned_user_id FROM vehicles ORDER BY id ASC').all()) {
+          localVehById.set(lv.id, lv);
+          const rk = `${normReg(lv.registration_no)}|${lv.assigned_user_id || 0}`;
+          if (normReg(lv.registration_no)) localVehByRegUser.set(rk, lv.id);
+        }
+
+        const updateVehStmt = localDb.prepare(`
+          UPDATE vehicles SET
+            registration_no = ?, name_model = ?, vehicle_type = ?,
+            device_id = COALESCE(?, device_id), imei_number = COALESCE(?, imei_number),
+            chassis_number = COALESCE(?, chassis_number), fuel_type = COALESCE(?, fuel_type),
+            assigned_user_id = COALESCE(?, assigned_user_id), status = ?,
+            current_speed = ?, max_speed_limit = ?, current_lat = ?, current_lng = ?,
+            odometer_km = ?, axle_type = ?, owner_name = COALESCE(?, owner_name),
+            total_toll_fee = MAX(?, COALESCE(total_toll_fee, 0))
+          WHERE id = ?
+        `);
+        const insertVehWithId = localDb.prepare(`
           INSERT INTO vehicles (
             id, registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
             fuel_type, assigned_user_id, status, current_speed, max_speed_limit, current_lat, current_lng,
             odometer_km, axle_type, owner_name, total_toll_fee
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT (id) DO UPDATE SET
-            registration_no = excluded.registration_no,
-            name_model = excluded.name_model,
-            vehicle_type = excluded.vehicle_type,
-            device_id = COALESCE(excluded.device_id, vehicles.device_id),
-            imei_number = COALESCE(excluded.imei_number, vehicles.imei_number),
-            chassis_number = COALESCE(excluded.chassis_number, vehicles.chassis_number),
-            fuel_type = COALESCE(excluded.fuel_type, vehicles.fuel_type),
-            assigned_user_id = COALESCE(excluded.assigned_user_id, vehicles.assigned_user_id),
-            status = excluded.status,
-            current_speed = excluded.current_speed,
-            max_speed_limit = excluded.max_speed_limit,
-            current_lat = excluded.current_lat,
-            current_lng = excluded.current_lng,
-            odometer_km = excluded.odometer_km,
-            axle_type = excluded.axle_type,
-            owner_name = COALESCE(excluded.owner_name, vehicles.owner_name),
-            total_toll_fee = MAX(excluded.total_toll_fee, vehicles.total_toll_fee)
+        `);
+        const insertVehAuto = localDb.prepare(`
+          INSERT INTO vehicles (
+            registration_no, name_model, vehicle_type, device_id, imei_number, chassis_number,
+            fuel_type, assigned_user_id, status, current_speed, max_speed_limit, current_lat, current_lng,
+            odometer_km, axle_type, owner_name, total_toll_fee
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const syncVehiclesTx = localDb.transaction((vehs) => {
           for (const v of vehs) {
-            let localUserId = v.assigned_user_id ? (supabaseToLocalUserMap.get(v.assigned_user_id) || null) : null;
+            let localUserId = v.assigned_user_id ? (supabaseToLocalUserMap.get(v.assigned_user_id) || v.assigned_user_id) : null;
+            if (localUserId) {
+              const userExists = localDb.prepare('SELECT id FROM users WHERE id = ?').get(localUserId);
+              if (!userExists) localUserId = null;
+            }
             if (!localUserId && v.owner_name) {
               const matchedUser = localDb.prepare('SELECT id FROM users WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) OR LOWER(TRIM(company_name)) = LOWER(TRIM(?))').get(v.owner_name, v.owner_name);
               if (matchedUser) localUserId = matchedUser.id;
             }
-            upsertVeh.run(
-              v.id, v.registration_no, v.name_model, v.vehicle_type, v.device_id || null, v.imei_number || null,
-              v.chassis_number || null, v.fuel_type || 'Diesel', localUserId,
-              v.status || 'stop', v.current_speed || 0, v.max_speed_limit || 80,
-              v.current_lat || 23.0125, v.current_lng || 79.0841, v.odometer_km || 0,
-              v.axle_type || '3-Axle Rigid', v.owner_name || null, v.total_toll_fee || 0
-            );
+
+            const cleanR = normReg(v.registration_no);
+            const rk = `${cleanR}|${localUserId || 0}`;
+            let targetLocalId = cleanR ? localVehByRegUser.get(rk) : null;
+            if (!targetLocalId && localVehById.has(v.id) && normReg(localVehById.get(v.id).registration_no) === cleanR) {
+              targetLocalId = v.id;
+            }
+
+            if (targetLocalId) {
+              updateVehStmt.run(
+                v.registration_no, v.name_model, v.vehicle_type, v.device_id || null, v.imei_number || null,
+                v.chassis_number || null, v.fuel_type || 'Diesel', localUserId,
+                v.status || 'stop', v.current_speed || 0, v.max_speed_limit || 80,
+                v.current_lat || 23.0125, v.current_lng || 79.0841, v.odometer_km || 0,
+                v.axle_type || '3-Axle Rigid', v.owner_name || null, v.total_toll_fee || 0,
+                targetLocalId
+              );
+              supabaseToLocalVehMap.set(v.id, targetLocalId);
+            } else if (!localVehById.has(v.id)) {
+              insertVehWithId.run(
+                v.id, v.registration_no, v.name_model, v.vehicle_type, v.device_id || null, v.imei_number || null,
+                v.chassis_number || null, v.fuel_type || 'Diesel', localUserId,
+                v.status || 'stop', v.current_speed || 0, v.max_speed_limit || 80,
+                v.current_lat || 23.0125, v.current_lng || 79.0841, v.odometer_km || 0,
+                v.axle_type || '3-Axle Rigid', v.owner_name || null, v.total_toll_fee || 0
+              );
+              localVehById.set(v.id, { id: v.id, registration_no: v.registration_no, assigned_user_id: localUserId });
+              if (cleanR) localVehByRegUser.set(rk, v.id);
+              supabaseToLocalVehMap.set(v.id, v.id);
+            } else {
+              // Avoid overwriting an unrelated local vehicle occupying v.id — allocate a fresh local ID
+              const info = insertVehAuto.run(
+                v.registration_no, v.name_model, v.vehicle_type, v.device_id || null, v.imei_number || null,
+                v.chassis_number || null, v.fuel_type || 'Diesel', localUserId,
+                v.status || 'stop', v.current_speed || 0, v.max_speed_limit || 80,
+                v.current_lat || 23.0125, v.current_lng || 79.0841, v.odometer_km || 0,
+                v.axle_type || '3-Axle Rigid', v.owner_name || null, v.total_toll_fee || 0
+              );
+              const newLocalId = Number(info.lastInsertRowid);
+              localVehById.set(newLocalId, { id: newLocalId, registration_no: v.registration_no, assigned_user_id: localUserId });
+              if (cleanR) localVehByRegUser.set(rk, newLocalId);
+              supabaseToLocalVehMap.set(v.id, newLocalId);
+            }
           }
         });
         syncVehiclesTx(vehRes.rows);
@@ -799,20 +990,29 @@ const supabaseService = {
         } catch (_) { }
       }
 
-      // 4. Sync Vehicle Allocations
+      // 4. Sync Vehicle Allocations (map Supabase IDs -> local SQLite IDs safely without overwriting)
       if (allocRes && allocRes.rows.length > 0) {
-        const insertAlloc = localDb.prepare(`
-          INSERT OR REPLACE INTO vehicle_allocations (
-            id, vehicle_id, user_id, allocated_by, route_id, allocation_status, notes
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        const findAlloc = localDb.prepare('SELECT id FROM vehicle_allocations WHERE vehicle_id = ? AND user_id = ? LIMIT 1');
+        const insertAllocAuto = localDb.prepare(`
+          INSERT INTO vehicle_allocations (
+            vehicle_id, user_id, allocated_by, route_id, allocation_status, notes
+          ) VALUES (?, ?, ?, ?, ?, ?)
         `);
         const syncAllocTx = localDb.transaction((allocs) => {
           for (const a of allocs) {
-            insertAlloc.run(
-              a.id, a.vehicle_id, a.user_id, a.allocated_by,
-              a.route_id, a.allocation_status || 'ACTIVE',
-              a.notes || 'Admin vehicle & route corridor allotment'
-            );
+            const locVehId = supabaseToLocalVehMap.get(a.vehicle_id) || a.vehicle_id;
+            const locUsrId = supabaseToLocalUserMap.get(a.user_id) || a.user_id;
+            if (!locVehId || !locUsrId) continue;
+            const exists = findAlloc.get(locVehId, locUsrId);
+            if (!exists) {
+              try {
+                insertAllocAuto.run(
+                  locVehId, locUsrId, a.allocated_by || 1,
+                  a.route_id || null, a.allocation_status || 'ACTIVE',
+                  a.notes || 'Admin vehicle & route corridor allotment'
+                );
+              } catch (_) { }
+            }
           }
         });
         syncAllocTx(allocRes.rows);
@@ -925,9 +1125,18 @@ const supabaseService = {
       localDb.pragma('foreign_keys = ON');
       localDb.pragma('wal_checkpoint(FULL)');
 
-      // 7. Check if any local SQLite vehicles were created offline and push ONLY those missing
-      const supabaseVehIds = new Set((vehRes.rows || []).map(v => v.id));
-      const unsyncedVehs = localDb.prepare('SELECT * FROM vehicles').all().filter(v => !supabaseVehIds.has(v.id));
+      // 7. Push any local SQLite users/vehicles/routes created offline or before sync that aren't in Cloud Supabase yet
+      const cloudUserEmails = new Set((usersRes.rows || []).map(u => String(u.email || '').trim().toLowerCase()).filter(Boolean));
+      const unsyncedUsers = localDb.prepare('SELECT * FROM users').all().filter(u => u.email && !cloudUserEmails.has(String(u.email).trim().toLowerCase()));
+      if (unsyncedUsers.length > 0) {
+        console.log(`>>> [Supabase Sync] Pushing ${unsyncedUsers.length} unsynced local users to Cloud Supabase...`);
+        for (const uu of unsyncedUsers) {
+          await this.syncUser(uu);
+        }
+      }
+
+      const supabaseVehRegUserKeys = new Set((vehRes.rows || []).map(v => `${normReg(v.registration_no)}|${v.assigned_user_id ? (supabaseToLocalUserMap.get(v.assigned_user_id) || v.assigned_user_id) : 0}`));
+      const unsyncedVehs = localDb.prepare('SELECT * FROM vehicles').all().filter(v => !supabaseVehRegUserKeys.has(`${normReg(v.registration_no)}|${v.assigned_user_id || 0}`));
       if (unsyncedVehs.length > 0) {
         console.log(`>>> [Supabase Sync] Pushing ${unsyncedVehs.length} unsynced vehicles to Cloud Supabase...`);
         for (const uv of unsyncedVehs) {

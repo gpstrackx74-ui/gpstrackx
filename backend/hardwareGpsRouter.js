@@ -10,6 +10,7 @@ const {
   getDeviceTelemetryHistory 
 } = require('./hardwareGpsDb');
 const { getHostNetworkIps } = require('./gpsHardwareServer');
+const supabaseService = require('./supabaseService');
 
 function createHardwareGpsRouter(mainFleetDb, authenticateToken, requireAdmin) {
   const router = express.Router();
@@ -95,7 +96,7 @@ function createHardwareGpsRouter(mainFleetDb, authenticateToken, requireAdmin) {
    * 5. POST /api/hardware-gps/link-device
    * User side (+Add Device Modal): validates IMEI & 6-digit code against Admin database
    */
-  router.post('/link-device', authenticateToken, (req, res) => {
+  router.post('/link-device', authenticateToken, async (req, res) => {
     try {
       const { vehicleName, vehicleNumber, imeiNumber, deviceCode } = req.body;
 
@@ -180,6 +181,28 @@ function createHardwareGpsRouter(mainFleetDb, authenticateToken, requireAdmin) {
         try {
           mainFleetDb.prepare('INSERT OR IGNORE INTO vehicle_allocations (vehicle_id, user_id) VALUES (?, ?)').run(vehicleId, req.user.id);
         } catch (_) {}
+
+        // Persist vehicle & allocation permanently to Supabase so it NEVER disappears after server restarts
+        try {
+          if (vehicleId) {
+            const fleetVeh = mainFleetDb.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicleId);
+            if (fleetVeh) {
+              await supabaseService.syncVehicle(fleetVeh, mainFleetDb);
+              await supabaseService.syncVehicleAllocation({
+                vehicle_id: vehicleId,
+                user_id: req.user.id,
+                registration_no: cleanReg,
+                user_phone: req.user.phone,
+                user_email: req.user.email,
+                allocated_by: req.user.id,
+                allocation_status: 'ACTIVE',
+                notes: 'Customer linked GPS hardware device'
+              });
+            }
+          }
+        } catch (syncErr) {
+          console.error('[Link Device Cloud Sync Warning]:', syncErr.message);
+        }
       } catch (dbErr) {
         console.error('[Vehicle Fleet Insert Warning]:', dbErr.message);
       }

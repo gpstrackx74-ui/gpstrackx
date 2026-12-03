@@ -665,25 +665,28 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
 });
 
 // Update Profile Information
-app.put('/api/auth/profile', authenticateToken, (req, res) => {
+app.put('/api/auth/profile', authenticateToken, async (req, res) => {
   const { name, phone } = req.body;
   if (!name || name.trim() === '') {
     return res.status(400).json({ error: 'Name cannot be empty' });
   }
   try {
     db.prepare('UPDATE users SET name = ?, phone = ? WHERE id = ?').run(name.trim(), phone || '', req.user.id);
-    const updated = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, created_at FROM users WHERE id = ?').get(req.user.id);
+    const fullUpdated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    if (fullUpdated) {
+      await supabaseService.syncUser(fullUpdated);
+    }
     res.json({
       message: 'Profile updated successfully',
       user: {
-        id: updated.id,
-        name: updated.name,
-        email: updated.email,
-        phone: updated.phone,
-        role: updated.role,
-        status: updated.status,
-        avatarColor: updated.avatar_color,
-        createdAt: updated.created_at
+        id: fullUpdated.id,
+        name: fullUpdated.name,
+        email: fullUpdated.email,
+        phone: fullUpdated.phone,
+        role: fullUpdated.role,
+        status: fullUpdated.status,
+        avatarColor: fullUpdated.avatar_color,
+        createdAt: fullUpdated.created_at
       }
     });
   } catch (err) {
@@ -692,7 +695,7 @@ app.put('/api/auth/profile', authenticateToken, (req, res) => {
 });
 
 // Change Password
-app.put('/api/auth/change-password', authenticateToken, (req, res) => {
+app.put('/api/auth/change-password', authenticateToken, async (req, res) => {
   const { currentPassword, newPassword } = req.body;
   if (!currentPassword || !newPassword) {
     return res.status(400).json({ error: 'Current password and new password are required' });
@@ -711,6 +714,10 @@ app.put('/api/auth/change-password', authenticateToken, (req, res) => {
 
   const hash = bcrypt.hashSync(newPassword, 10);
   db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hash, req.user.id);
+  const fullUpdated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (fullUpdated) {
+    await supabaseService.syncUser(fullUpdated);
+  }
   res.json({ message: 'Password changed successfully' });
 });
 
@@ -1263,7 +1270,7 @@ app.get('/api/vehicles/:id', authenticateToken, (req, res) => {
 });
 
 // Add New Vehicle (Admin Only)
-app.post('/api/vehicles', authenticateToken, requireAdmin, (req, res) => {
+app.post('/api/vehicles', authenticateToken, requireAdmin, async (req, res) => {
   const {
     registration_no,
     name_model,
@@ -1335,16 +1342,21 @@ app.post('/api/vehicles', authenticateToken, requireAdmin, (req, res) => {
 
     const newVehicle = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(result.lastInsertRowid);
     if (newVehicle) {
-      supabaseService.syncVehicle(newVehicle);
+      await supabaseService.syncVehicle(newVehicle, db);
       if (assigned_user_id) {
+        const assignedUid = parseInt(assigned_user_id);
+        const assignedUser = db.prepare('SELECT phone, email FROM users WHERE id = ?').get(assignedUid);
         db.prepare(`
           INSERT INTO vehicle_allocations (vehicle_id, user_id, allocated_by, route_id, allocation_status, notes)
           VALUES (?, ?, ?, NULL, 'ACTIVE', 'Admin created vehicle and assigned to user')
-        `).run(newVehicle.id, parseInt(assigned_user_id), req.user.id);
+        `).run(newVehicle.id, assignedUid, req.user.id);
 
-        supabaseService.syncVehicleAllocation({
+        await supabaseService.syncVehicleAllocation({
           vehicle_id: newVehicle.id,
-          user_id: parseInt(assigned_user_id),
+          user_id: assignedUid,
+          registration_no: newVehicle.registration_no,
+          user_phone: assignedUser?.phone,
+          user_email: assignedUser?.email,
           allocated_by: req.user.id,
           route_id: null,
           allocation_status: 'ACTIVE',
@@ -1359,7 +1371,7 @@ app.post('/api/vehicles', authenticateToken, requireAdmin, (req, res) => {
 });
 
 // Edit Vehicle (Admin Only)
-app.put('/api/vehicles/:id', authenticateToken, requireAdmin, (req, res) => {
+app.put('/api/vehicles/:id', authenticateToken, requireAdmin, async (req, res) => {
   const vehicleId = req.params.id;
   const {
     registration_no,
@@ -1375,7 +1387,7 @@ app.put('/api/vehicles/:id', authenticateToken, requireAdmin, (req, res) => {
     axle_type
   } = req.body;
 
-  const vehicle = db.prepare('SELECT id, assigned_user_id FROM vehicles WHERE id = ?').get(vehicleId);
+  const vehicle = db.prepare('SELECT id, registration_no, assigned_user_id, device_id, current_speed FROM vehicles WHERE id = ?').get(vehicleId);
   if (!vehicle) return res.status(404).json({ error: 'Vehicle not found' });
 
   const cleanReg = registration_no.trim().toUpperCase();
@@ -1441,19 +1453,24 @@ app.put('/api/vehicles/:id', authenticateToken, requireAdmin, (req, res) => {
 
     const updated = db.prepare('SELECT * FROM vehicles WHERE id = ?').get(vehicleId);
     if (updated) {
-      supabaseService.syncVehicle(updated);
+      await supabaseService.syncVehicle({ ...updated, previousRegistrationNo: vehicle.registration_no }, db);
 
       // Track user allocation changes
       if (assigned_user_id && parseInt(assigned_user_id) !== vehicle.assigned_user_id) {
+        const assignedUid = parseInt(assigned_user_id);
+        const assignedUser = db.prepare('SELECT phone, email FROM users WHERE id = ?').get(assignedUid);
         const activeRoute = db.prepare('SELECT id FROM routes WHERE vehicle_id = ? AND is_active = 1').get(vehicleId);
         db.prepare(`
           INSERT INTO vehicle_allocations (vehicle_id, user_id, allocated_by, route_id, allocation_status, notes)
           VALUES (?, ?, ?, ?, 'ACTIVE', 'Admin updated vehicle user assignment')
-        `).run(vehicleId, parseInt(assigned_user_id), req.user.id, activeRoute ? activeRoute.id : null);
+        `).run(vehicleId, assignedUid, req.user.id, activeRoute ? activeRoute.id : null);
 
-        supabaseService.syncVehicleAllocation({
+        await supabaseService.syncVehicleAllocation({
           vehicle_id: parseInt(vehicleId),
-          user_id: parseInt(assigned_user_id),
+          user_id: assignedUid,
+          registration_no: updated.registration_no,
+          user_phone: assignedUser?.phone,
+          user_email: assignedUser?.email,
           allocated_by: req.user.id,
           route_id: activeRoute ? activeRoute.id : null,
           allocation_status: 'ACTIVE',
@@ -1595,7 +1612,7 @@ app.get('/api/users', authenticateToken, requireAdmin, (req, res) => {
   res.json(users);
 });
 
-app.post('/api/users', authenticateToken, requireAdmin, (req, res) => {
+app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
   const { name, email, password, phone, role, status, company_name } = req.body;
 
   if (!name || !name.trim()) {
@@ -1639,7 +1656,7 @@ app.post('/api/users', authenticateToken, requireAdmin, (req, res) => {
 
     const newUser = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, created_at FROM users WHERE id = ?').get(result.lastInsertRowid);
     try {
-      supabaseService.syncUser({ ...newUser, password: hash });
+      await supabaseService.syncUser({ ...newUser, password: hash });
     } catch (e) { }
     return res.status(201).json(newUser);
   } catch (err) {
@@ -2182,14 +2199,15 @@ app.post('/api/routes/save-corridor', authenticateToken, requireAdmin, async (re
     estimated_travel_time_min,
     overview_polyline,
     waypoints,
-    toll_gates
+    toll_gates,
+    as_new
   } = req.body;
 
   if (!route_name || !start_location_name || !end_location_name) {
     return res.status(400).json({ error: 'Route name, start point, and destination are required' });
   }
 
-  const cleanRouteName = (route_name || '')
+  let cleanRouteName = (route_name || '')
     .replace(/^[A-Z0-9]{8,12}:\s*/i, '')
     .replace(/\r?\n/g, ' ')
     .replace(/\s+/g, ' ')
@@ -2202,11 +2220,21 @@ app.post('/api/routes/save-corridor', authenticateToken, requireAdmin, async (re
   const tollJson = typeof toll_gates === 'string' ? toll_gates : JSON.stringify(toll_gates || []);
 
   try {
-    const existing = db.prepare(`
-      SELECT id FROM saved_corridors 
-      WHERE LOWER(TRIM(route_name)) = LOWER(TRIM(?))
-         OR (LOWER(TRIM(start_location_name)) = LOWER(TRIM(?)) AND LOWER(TRIM(end_location_name)) = LOWER(TRIM(?)))
-    `).get(cleanRouteName, sLoc, eLoc);
+    // Match strictly by exact route_name (NEVER by start/end location, so modified/variant routes add cleanly instead of overwriting old routes)
+    let existing = db.prepare('SELECT id FROM saved_corridors WHERE LOWER(TRIM(route_name)) = LOWER(TRIM(?))').get(cleanRouteName);
+
+    // If explicitly saving a modified corridor as a brand-new route and same name already exists, auto-number it so old route is untouched
+    if (existing && as_new) {
+      let counter = 2;
+      let candidate = `${cleanRouteName} (${counter})`;
+      while (db.prepare('SELECT id FROM saved_corridors WHERE LOWER(TRIM(route_name)) = LOWER(TRIM(?))').get(candidate)) {
+        counter++;
+        candidate = `${cleanRouteName} (${counter})`;
+      }
+      cleanRouteName = candidate;
+      existing = null;
+    }
+
     let corridorId;
 
     if (existing) {
@@ -2257,12 +2285,12 @@ app.post('/api/routes/save-corridor', authenticateToken, requireAdmin, async (re
   }
 });
 
-app.put('/api/users/:id', authenticateToken, requireAdmin, (req, res) => {
+app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
   const userId = req.params.id;
-  const { name, email, phone, role, status, password } = req.body;
+  const { name, email, phone, role, status, password, company_name } = req.body;
 
-  const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
-  if (!user) return res.status(404).json({ error: 'User not found' });
+  const oldUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!oldUser) return res.status(404).json({ error: 'User not found' });
 
   const cleanPhone = cleanPhoneNumber(phone || '');
   if (phone && phone.trim() && cleanPhone.length !== 10) {
@@ -2279,19 +2307,33 @@ app.put('/api/users/:id', authenticateToken, requireAdmin, (req, res) => {
     }
   }
 
+  const nextName = name && name.trim() ? name.trim() : oldUser.name;
+  const nextEmail = email && email.trim() ? email.toLowerCase().trim() : oldUser.email;
+  const nextPhone = cleanPhone
+    ? (phone && phone.trim().startsWith('+') ? phone.trim() : `+91 ${cleanPhone}`)
+    : (phone !== undefined ? (phone || '') : oldUser.phone);
+  const nextRole = role || oldUser.role || 'user';
+  const nextStatus = status || oldUser.status || 'active';
+  const nextCompany = company_name !== undefined ? company_name : oldUser.company_name;
+
   try {
     if (password && password.trim() !== '') {
       const hash = bcrypt.hashSync(password, 10);
       db.prepare(`
-        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, password = ? WHERE id = ?
-      `).run(name.trim(), email.toLowerCase().trim(), phone || '', role || 'user', status || 'active', hash, userId);
+        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, password = ?, company_name = ? WHERE id = ?
+      `).run(nextName, nextEmail, nextPhone, nextRole, nextStatus, hash, nextCompany || null, userId);
     } else {
       db.prepare(`
-        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ? WHERE id = ?
-      `).run(name.trim(), email.toLowerCase().trim(), phone || '', role || 'user', status || 'active', userId);
+        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, company_name = ? WHERE id = ?
+      `).run(nextName, nextEmail, nextPhone, nextRole, nextStatus, nextCompany || null, userId);
     }
 
-    const updated = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, created_at FROM users WHERE id = ?').get(userId);
+    const fullUpdated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    if (fullUpdated) {
+      await supabaseService.syncUser({ ...fullUpdated, previousEmail: oldUser.email });
+    }
+
+    const updated = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, created_at FROM users WHERE id = ?').get(userId);
     res.json(updated);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update user: ' + err.message });
@@ -3117,8 +3159,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
       const existingCorridor = db.prepare(`
         SELECT id FROM saved_corridors 
         WHERE LOWER(TRIM(route_name)) = LOWER(TRIM(?))
-           OR (LOWER(TRIM(start_location_name)) = LOWER(TRIM(?)) AND LOWER(TRIM(end_location_name)) = LOWER(TRIM(?)))
-      `).get(cleanCorridorName, sLoc, eLoc);
+      `).get(cleanCorridorName);
 
       let savedCorridorRow;
       if (existingCorridor) {
@@ -3323,8 +3364,7 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
       const existingCorridor = db.prepare(`
         SELECT id FROM saved_corridors 
         WHERE LOWER(TRIM(route_name)) = LOWER(TRIM(?))
-           OR (LOWER(TRIM(start_location_name)) = LOWER(TRIM(?)) AND LOWER(TRIM(end_location_name)) = LOWER(TRIM(?)))
-      `).get(cleanCorridorName, sLoc, eLoc);
+      `).get(cleanCorridorName);
 
       let savedCorridorRow;
       if (existingCorridor) {
@@ -3749,19 +3789,14 @@ app.get('/api/routes/saved-corridors', authenticateToken, async (req, res) => {
 
     const combined = [];
     const seenNames = new Set();
-    const seenEndpoints = new Set();
 
-    // 1. Process dedicated saved corridors first (Highest priority permanent corridors)
+    // 1. Process dedicated saved corridors first (Highest priority permanent corridors - preserve every unique route_name)
     for (const c of dedicatedCorridors) {
       const cleanName = getCleanName(c.route_name, c.start_location_name, c.end_location_name);
       const nameKey = cleanName.toLowerCase();
-      const startClean = (c.start_location_name || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-      const endClean = (c.end_location_name || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-      const endPointKey = startClean && endClean ? `${startClean}__${endClean}` : null;
 
-      if (!seenNames.has(nameKey) && (!endPointKey || !seenEndpoints.has(endPointKey))) {
+      if (nameKey && !seenNames.has(nameKey)) {
         seenNames.add(nameKey);
-        if (endPointKey) seenEndpoints.add(endPointKey);
 
         let wp = [];
         try { if (c.waypoints_json) wp = typeof c.waypoints_json === 'string' ? JSON.parse(c.waypoints_json) : c.waypoints_json; } catch (_) { }
@@ -3777,17 +3812,13 @@ app.get('/api/routes/saved-corridors', authenticateToken, async (req, res) => {
       }
     }
 
-    // 2. Process routes from routes table (only add if not already in saved corridors)
+    // 2. Process routes from routes table (only add if route_name not already in saved corridors)
     for (const r of routesCorridors) {
       const cleanName = getCleanName(r.route_name, r.start_location_name, r.end_location_name);
       const nameKey = cleanName.toLowerCase();
-      const startClean = (r.start_location_name || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-      const endClean = (r.end_location_name || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-      const endPointKey = startClean && endClean ? `${startClean}__${endClean}` : null;
 
-      if (!seenNames.has(nameKey) && (!endPointKey || !seenEndpoints.has(endPointKey))) {
+      if (nameKey && !seenNames.has(nameKey)) {
         seenNames.add(nameKey);
-        if (endPointKey) seenEndpoints.add(endPointKey);
 
         let wp = [];
         try { if (r.waypoints_json) wp = typeof r.waypoints_json === 'string' ? JSON.parse(r.waypoints_json) : r.waypoints_json; } catch (_) { }
