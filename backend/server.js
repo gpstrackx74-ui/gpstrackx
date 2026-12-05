@@ -2677,6 +2677,145 @@ app.post('/api/routes/calculate', authenticateToken, requireAdmin, async (req, r
   }
 });
 
+// Generate FASTag toll transactions & bills for manual/planned route tolls (idempotent, never pollutes imported Excel statements)
+function generateFastagBillsForRoute({
+  routeId,
+  vehicle,
+  toll_gates,
+  trip_date,
+  start_trip_time,
+  estimated_travel_time_min,
+  start_lat,
+  start_lng,
+  is_manual_route,
+  axle_type
+}) {
+  if (!vehicle || !Array.isArray(toll_gates) || toll_gates.length === 0) return;
+
+  try {
+    const ftCols = db.prepare('PRAGMA table_info(fastag_transactions)').all().map(c => c.name);
+    if (!ftCols.includes('description')) {
+      db.exec('ALTER TABLE fastag_transactions ADD COLUMN description TEXT');
+    }
+  } catch (e) { }
+
+  const effectiveTripDate = trip_date || new Date().toISOString().split('T')[0];
+  const cleanReg = normalizeVehicleReg(vehicle.registration_no);
+  const existingVehTxs = db.prepare(`
+    SELECT transaction_id, vehicle_registration_no, toll_plaza_name, description, amount, crossing_time, route_id, lane_direction, wallet_balance_after
+    FROM fastag_transactions
+    WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(vehicle_registration_no, '')), '-', ''), ' ', '')) = ?
+       OR vehicle_id = ?
+    ORDER BY id DESC
+  `).all(cleanReg, vehicle.id);
+
+  const hasImportedExcelOnDate = existingVehTxs.some(tx => {
+    if (tx.route_id != null || String(tx.transaction_id || '').startsWith('TXN-FTG-')) return false;
+    const { dateOnly } = parseFastagTimeParts(tx.crossing_time);
+    return dateOnly === effectiveTripDate;
+  });
+
+  const existingSigs = new Set(existingVehTxs.map(r => buildFastagSignature(r, 'minute')));
+  const usedTxnIds = new Set(existingVehTxs.map(r => String(r.transaction_id || '').trim()).filter(Boolean));
+  let runningBalance = existingVehTxs[0]?.wallet_balance_after != null
+    ? Number(existingVehTxs[0].wallet_balance_after)
+    : 15000.0;
+
+  const axleLabelMap = {
+    '2-axle': 'Commercial Truck (LCV / 2-Axle)',
+    '3-axle': 'Commercial Truck (HCV / 3-Axle Truck)',
+    '4-axle': 'Commercial Truck (MAV / 4-Axle)',
+    '5-axle': 'Commercial Truck (MAV / 5-Axle)',
+    '6-axle': 'Commercial Truck (HCV / 6-Axle)',
+    '7-axle-plus': 'Oversized Commercial (7+ Axle)'
+  };
+  const vehicleClassLabel = axleLabelMap[axle_type] || 'Commercial Truck (HCV / 3-Axle Truck)';
+  const estMins = Math.max(30, Number(estimated_travel_time_min) || 180);
+  const validTollsForBills = toll_gates.filter(t => Number(t.charges) > 0 || t.is_manual);
+  if (validTollsForBills.length === 0) return;
+
+  const insertFastagStmt = db.prepare(`
+    INSERT INTO fastag_transactions (
+      transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
+      vehicle_class, route_id, toll_plaza_name, description, highway_name, lat, lng,
+      amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
+      lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  validTollsForBills.forEach((t, idx) => {
+    const isManualToll = Boolean(t.is_manual || is_manual_route);
+    if (!isManualToll && hasImportedExcelOnDate) {
+      return;
+    }
+
+    const lat = Number(t.lat) || Number(start_lat) || 21.25;
+    const lng = Number(t.lng) || Number(start_lng) || 81.63;
+    const rawPlazaName = String(t.name || '').trim();
+    const tariff = fastagService.getTruckTollTariff(lat, lng, rawPlazaName, axle_type || '3-axle');
+    const plazaName = rawPlazaName || tariff.officialName;
+    const finalAmount = Number(t.charges) > 0 ? Number(t.charges) : tariff.truckRate;
+    if (!finalAmount || finalAmount <= 0) return;
+
+    const offsetMins = Math.round(((idx + 1) / (validTollsForBills.length + 1)) * estMins);
+    const crossingTime = fastagService.formatCrossingTimestamp(
+      effectiveTripDate,
+      start_trip_time || '08:00 AM',
+      offsetMins
+    );
+    const desc = `FasTag Toll Payment at ${plazaName.toUpperCase()}`;
+
+    const candidateSig = buildFastagSignature({
+      vehicle_registration_no: vehicle.registration_no,
+      crossing_time: crossingTime,
+      amount: finalAmount,
+      toll_plaza_name: plazaName,
+      description: desc
+    }, 'minute');
+
+    if (existingSigs.has(candidateSig)) {
+      return;
+    }
+    existingSigs.add(candidateSig);
+
+    let txnId = fastagService.generateTransactionId(crossingTime);
+    while (usedTxnIds.has(txnId)) {
+      txnId = fastagService.generateTransactionId(crossingTime);
+    }
+    usedTxnIds.add(txnId);
+    const netcRef = fastagService.generateNetcReference(crossingTime);
+    const tagId = fastagService.generateTagId(vehicle.registration_no);
+    const balBefore = runningBalance;
+    const balAfter = Math.max(0, balBefore - finalAmount);
+    runningBalance = balAfter;
+
+    insertFastagStmt.run(
+      txnId,
+      netcRef,
+      tagId,
+      vehicle.id,
+      vehicle.registration_no,
+      vehicleClassLabel,
+      routeId,
+      plazaName,
+      desc,
+      t.highway || tariff.highway,
+      lat,
+      lng,
+      finalAmount,
+      finalAmount,
+      0,
+      tariff.concessionaire,
+      tariff.gstin,
+      isManualToll ? 'Manual Route Toll (FASTag ETC)' : 'Lane 04 - Dedicated FASTag ETC',
+      'SUCCESS',
+      crossingTime,
+      balBefore,
+      balAfter
+    );
+  });
+}
+
 // ---------------- BATCH IMPORT MULTI-ROW TRIPS FROM EXCEL ---------------- //
 // Admin imports Excel with multiple loading/unloading dates, times, and stoppages.
 // Creates trip history across one or multiple vehicles with 0 overlap collision errors.
@@ -2698,7 +2837,9 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
     route_color,
     toll_gates = [],
     alternative_routes = [],
-    trips = []
+    trips = [],
+    is_manual_route,
+    axle_type
   } = req.body;
 
   if (!vehicle_id && !assigned_user_id) {
@@ -3099,7 +3240,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           });
         }
 
-        // Insert manual tolls
+        // Insert manual tolls & generate corresponding FASTag toll bills
         if (toll_gates && Array.isArray(toll_gates)) {
           const manualStmt = db.prepare(`
             INSERT INTO manual_toll_gates (route_id, name, lat, lng, charges, toll_type)
@@ -3108,10 +3249,20 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           toll_gates.forEach(t => {
             manualStmt.run(routeId, t.name, t.lat, t.lng, t.charges || 0, t.toll_type || 'FASTag ETC');
           });
-        }
 
-        // Note: Do NOT auto-generate fake FASTag bills when planning/importing routes;
-        // FASTag billing strictly shows authentic imported FASTag statements & admin manual bills.
+          generateFastagBillsForRoute({
+            routeId,
+            vehicle: currentVehicle,
+            toll_gates,
+            trip_date: tripItem.sD,
+            start_trip_time: tripItem.sT,
+            estimated_travel_time_min: durationMin,
+            start_lat,
+            start_lng,
+            is_manual_route: is_manual_route !== undefined ? Boolean(is_manual_route) : toll_gates.some(t => Boolean(t.is_manual)),
+            axle_type
+          });
+        }
 
         createdRoutes.push({
           id: routeId,
@@ -3237,9 +3388,15 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           }
         }
 
+        const batchFastagTxs = [];
         for (const cr of createdRoutes) {
           const fullRoute = db.prepare('SELECT * FROM routes WHERE id = ?').get(cr.id);
           if (fullRoute) await supabaseService.syncRoute(fullRoute);
+          const rTxs = db.prepare('SELECT * FROM fastag_transactions WHERE route_id = ?').all(cr.id);
+          batchFastagTxs.push(...rTxs);
+        }
+        if (batchFastagTxs.length > 0 && typeof supabaseService.syncFastagTransactionsBatch === 'function') {
+          await supabaseService.syncFastagTransactionsBatch(batchFastagTxs);
         }
       } catch (err) {
         console.error('[Batch Import Supabase Sync Error]:', err.message);
@@ -3463,128 +3620,17 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         );
       });
 
-      // Generate FASTag toll transactions & bills for manual routes / manual tolls
-      // (while preserving existing imported bank Excel statements without duplicating/polluting them)
-      try {
-        const ftCols = db.prepare('PRAGMA table_info(fastag_transactions)').all().map(c => c.name);
-        if (!ftCols.includes('description')) {
-          db.exec('ALTER TABLE fastag_transactions ADD COLUMN description TEXT');
-        }
-      } catch (e) { }
-
-      const effectiveTripDate = trip_date || new Date().toISOString().split('T')[0];
-      const cleanReg = normalizeVehicleReg(vehicle.registration_no);
-      const existingVehTxs = db.prepare(`
-        SELECT transaction_id, vehicle_registration_no, toll_plaza_name, description, amount, crossing_time, route_id, lane_direction, wallet_balance_after
-        FROM fastag_transactions
-        WHERE UPPER(REPLACE(REPLACE(TRIM(COALESCE(vehicle_registration_no, '')), '-', ''), ' ', '')) = ?
-           OR vehicle_id = ?
-        ORDER BY id DESC
-      `).all(cleanReg, vehicle_id);
-
-      const hasImportedExcelOnDate = existingVehTxs.some(tx => {
-        if (tx.route_id != null || String(tx.transaction_id || '').startsWith('TXN-FTG-')) return false;
-        const { dateOnly } = parseFastagTimeParts(tx.crossing_time);
-        return dateOnly === effectiveTripDate;
-      });
-
-      const existingSigs = new Set(existingVehTxs.map(r => buildFastagSignature(r, 'minute')));
-      const usedTxnIds = new Set(existingVehTxs.map(r => String(r.transaction_id || '').trim()).filter(Boolean));
-      let runningBalance = existingVehTxs[0]?.wallet_balance_after != null
-        ? Number(existingVehTxs[0].wallet_balance_after)
-        : 15000.0;
-
-      const axleLabelMap = {
-        '2-axle': 'Commercial Truck (LCV / 2-Axle)',
-        '3-axle': 'Commercial Truck (HCV / 3-Axle Truck)',
-        '4-axle': 'Commercial Truck (MAV / 4-Axle)',
-        '5-axle': 'Commercial Truck (MAV / 5-Axle)',
-        '6-axle': 'Commercial Truck (HCV / 6-Axle)',
-        '7-axle-plus': 'Oversized Commercial (7+ Axle)'
-      };
-      const vehicleClassLabel = axleLabelMap[axle_type] || 'Commercial Truck (HCV / 3-Axle Truck)';
-      const estMins = Math.max(30, Number(estimated_travel_time_min) || 180);
-      const validTollsForBills = toll_gates.filter(t => Number(t.charges) > 0 || t.is_manual);
-
-      const insertFastagStmt = db.prepare(`
-        INSERT INTO fastag_transactions (
-          transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
-          vehicle_class, route_id, toll_plaza_name, description, highway_name, lat, lng,
-          amount, base_toll_fee, gst_amount, concessionaire_name, gstin,
-          lane_direction, payment_status, crossing_time, wallet_balance_before, wallet_balance_after
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      validTollsForBills.forEach((t, idx) => {
-        const isManualToll = Boolean(t.is_manual || is_manual_route);
-        if (!isManualToll && hasImportedExcelOnDate) {
-          return;
-        }
-
-        const lat = Number(t.lat) || Number(start_lat) || 21.25;
-        const lng = Number(t.lng) || Number(start_lng) || 81.63;
-        const rawPlazaName = String(t.name || '').trim();
-        const tariff = fastagService.getTruckTollTariff(lat, lng, rawPlazaName, axle_type || '3-axle');
-        const plazaName = rawPlazaName || tariff.officialName;
-        const finalAmount = Number(t.charges) > 0 ? Number(t.charges) : tariff.truckRate;
-        if (!finalAmount || finalAmount <= 0) return;
-
-        const offsetMins = Math.round(((idx + 1) / (validTollsForBills.length + 1)) * estMins);
-        const crossingTime = fastagService.formatCrossingTimestamp(
-          effectiveTripDate,
-          start_trip_time || '08:00 AM',
-          offsetMins
-        );
-        const desc = `FasTag Toll Payment at ${plazaName.toUpperCase()}`;
-
-        const candidateSig = buildFastagSignature({
-          vehicle_registration_no: vehicle.registration_no,
-          crossing_time: crossingTime,
-          amount: finalAmount,
-          toll_plaza_name: plazaName,
-          description: desc
-        }, 'minute');
-
-        if (existingSigs.has(candidateSig)) {
-          return;
-        }
-        existingSigs.add(candidateSig);
-
-        let txnId = fastagService.generateTransactionId(crossingTime);
-        while (usedTxnIds.has(txnId)) {
-          txnId = fastagService.generateTransactionId(crossingTime);
-        }
-        usedTxnIds.add(txnId);
-        const netcRef = fastagService.generateNetcReference(crossingTime);
-        const tagId = fastagService.generateTagId(vehicle.registration_no);
-        const balBefore = runningBalance;
-        const balAfter = Math.max(0, balBefore - finalAmount);
-        runningBalance = balAfter;
-
-        insertFastagStmt.run(
-          txnId,
-          netcRef,
-          tagId,
-          vehicle_id,
-          vehicle.registration_no,
-          vehicleClassLabel,
-          routeId,
-          plazaName,
-          desc,
-          t.highway || tariff.highway,
-          lat,
-          lng,
-          finalAmount,
-          finalAmount,
-          0,
-          tariff.concessionaire,
-          tariff.gstin,
-          isManualToll ? 'Manual Route Toll (FASTag ETC)' : 'Lane 04 - Dedicated FASTag ETC',
-          'SUCCESS',
-          crossingTime,
-          balBefore,
-          balAfter
-        );
+      generateFastagBillsForRoute({
+        routeId,
+        vehicle,
+        toll_gates,
+        trip_date,
+        start_trip_time,
+        estimated_travel_time_min,
+        start_lat,
+        start_lng,
+        is_manual_route,
+        axle_type
       });
     }
 

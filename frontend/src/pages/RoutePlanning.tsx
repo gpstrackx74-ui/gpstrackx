@@ -956,8 +956,10 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
           route_color: currentRoute.color,
           toll_gates: currentTolls,
           alternative_routes: sanitizedAltRoutes,
-          trips: parsedTrips
-        });
+          trips: parsedTrips,
+          is_manual_route: !isExcelRouteActive || currentRoute.id.startsWith('custom-manual-') || currentTolls.some(t => Boolean(t.is_manual)),
+          axle_type: selectedAxle
+        } as any);
 
         setBatchImportResult(res);
 
@@ -1812,6 +1814,7 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     });
 
     setCustomTollsAdded(prev => [...prev, newToll]);
+    setBatchImportResult(null);
     setRoutes(prev => prev.map(r => ({
       ...r,
       tollGates: [...(r.tollGates || []), newToll],

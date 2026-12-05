@@ -104,19 +104,51 @@ export const GooglePegmanSvg: React.FC<{ className?: string }> = ({ className = 
   </svg>
 );
 
-// Simplify dense GPS coordinate arrays for responsive Google Maps polyline editing
-function simplifyCoords(coords: [number, number][], targetCount: number = 60): [number, number][] {
-  if (coords.length <= targetCount) return coords;
-  const step = Math.ceil(coords.length / targetCount);
-  const result: [number, number][] = [];
-  for (let i = 0; i < coords.length; i += step) {
-    result.push(coords[i]);
+// Preserve 100% of road curves with Ramer-Douglas-Peucker (~4m tolerance) ONLY when coordinates are huge (>1500)
+function perpDistSq(p: [number, number], a: [number, number], b: [number, number]): number {
+  let x = a[0], y = a[1];
+  const dx = b[0] - x, dy = b[1] - y;
+  if (dx !== 0 || dy !== 0) {
+    const t = Math.max(0, Math.min(1, ((p[0] - x) * dx + (p[1] - y) * dy) / (dx * dx + dy * dy)));
+    x += dx * t;
+    y += dy * t;
   }
-  const last = coords[coords.length - 1];
-  if (result[result.length - 1][0] !== last[0] || result[result.length - 1][1] !== last[1]) {
-    result.push(last);
+  const ex = p[0] - x, ey = p[1] - y;
+  return ex * ex + ey * ey;
+}
+
+function rdpSimplify(coords: [number, number][], epsSq: number): [number, number][] {
+  if (coords.length <= 2) return coords;
+  const keep = new Uint8Array(coords.length);
+  keep[0] = 1;
+  keep[coords.length - 1] = 1;
+  const stack: Array<[number, number]> = [[0, coords.length - 1]];
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    let maxDist = 0, index = -1;
+    for (let i = start + 1; i < end; i++) {
+      const d = perpDistSq(coords[i], coords[start], coords[end]);
+      if (d > maxDist) {
+        maxDist = d;
+        index = i;
+      }
+    }
+    if (maxDist > epsSq && index !== -1) {
+      keep[index] = 1;
+      stack.push([start, index], [index, end]);
+    }
   }
-  return result;
+  const out: [number, number][] = [];
+  for (let i = 0; i < coords.length; i++) {
+    if (keep[i]) out.push(coords[i]);
+  }
+  return out;
+}
+
+function preserveAccurateRoadCoords(coords: [number, number][], maxCount: number = 1500): [number, number][] {
+  if (coords.length <= maxCount) return coords;
+  // ~4.4m tolerance preserves every highway turn, flyover, and bend without straight shortcuts
+  return rdpSimplify(coords, 0.00004 * 0.00004);
 }
 
 interface ParkingPoint {
@@ -821,11 +853,8 @@ export const GoogleMapsView: React.FC<GoogleMapsViewProps> = ({
       if (validCoords.length < 2) return;
 
       const isSelected = route.id === selectedRouteId || routes.length === 1;
-      // For very dense GPS tracks (>70 points), simplify to ~60 control points so Google Maps
-      // native midpoint handles and vertices are crisp, clean, and easy to adjust
-      const editableCoords = (validCoords.length > 70 && (isDraggableRoute || isTrimMode))
-        ? simplifyCoords(validCoords, 60)
-        : validCoords;
+      // Preserve 100% genuine road curve geometry on the map (no coarse 60-point straight-line decimation)
+      const editableCoords = preserveAccurateRoadCoords(validCoords, 1500);
       const path = editableCoords.map(([lat, lng]) => new google.maps.LatLng(lat, lng));
 
       for (let i = 0; i < path.length; i += 8) {

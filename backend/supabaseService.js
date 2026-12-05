@@ -516,21 +516,7 @@ const supabaseService = {
         if (vRes.rows.length > 0) supabaseVehId = vRes.rows[0].id;
       }
 
-      await pool.query(`
-        INSERT INTO fastag_transactions (
-          transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
-          vehicle_class, route_id, toll_plaza_name, description, highway_name, lat, lng, amount,
-          base_toll_fee, gst_amount, concessionaire_name, gstin, lane_direction,
-          payment_status, crossing_time, wallet_balance_before, wallet_balance_after
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
-        ON CONFLICT (transaction_id) DO UPDATE SET
-          toll_plaza_name = EXCLUDED.toll_plaza_name,
-          description = EXCLUDED.description,
-          amount = EXCLUDED.amount,
-          crossing_time = EXCLUDED.crossing_time,
-          wallet_balance_before = EXCLUDED.wallet_balance_before,
-          wallet_balance_after = EXCLUDED.wallet_balance_after
-      `, [
+      const params = [
         tx.transaction_id,
         tx.netc_reference_no,
         tx.tag_id,
@@ -553,7 +539,34 @@ const supabaseService = {
         tx.crossing_time || new Date().toISOString(),
         tx.wallet_balance_before || 15000,
         tx.wallet_balance_after || 14000
-      ]);
+      ];
+
+      const upsertSql = `
+        INSERT INTO fastag_transactions (
+          transaction_id, netc_reference_no, tag_id, vehicle_id, vehicle_registration_no,
+          vehicle_class, route_id, toll_plaza_name, description, highway_name, lat, lng, amount,
+          base_toll_fee, gst_amount, concessionaire_name, gstin, lane_direction,
+          payment_status, crossing_time, wallet_balance_before, wallet_balance_after
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+        ON CONFLICT (transaction_id) DO UPDATE SET
+          toll_plaza_name = EXCLUDED.toll_plaza_name,
+          description = EXCLUDED.description,
+          amount = EXCLUDED.amount,
+          crossing_time = EXCLUDED.crossing_time,
+          wallet_balance_before = EXCLUDED.wallet_balance_before,
+          wallet_balance_after = EXCLUDED.wallet_balance_after
+      `;
+
+      try {
+        await pool.query(upsertSql, params);
+      } catch (insertErr) {
+        if (tx.route_id && /foreign key|routes/i.test(insertErr.message || '')) {
+          params[6] = null;
+          await pool.query(upsertSql, params);
+        } else {
+          throw insertErr;
+        }
+      }
     } catch (err) {
       console.error('[Supabase syncFastag Error]:', err.message);
     }

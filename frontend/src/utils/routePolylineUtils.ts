@@ -187,38 +187,49 @@ function appendDeduped(target: [number, number][], points: [number, number][]) {
 
 async function fetchOsrmRoadSegment(waypoints: [number, number][]): Promise<[number, number][] | null> {
   if (waypoints.length < 2) return null;
-  try {
-    const coordStr = waypoints.map((p) => `${p[1]},${p[0]}`).join(';');
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 9000);
+  const coordStr = waypoints.map((p) => `${p[1]},${p[0]}`).join(';');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 9000);
 
-    const res = await fetch(
-      `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&continue_straight=true`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timeoutId);
+      const res = await fetch(
+        `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&continue_straight=true`,
+        { signal: controller.signal }
+      );
+      clearTimeout(timeoutId);
 
-    if (!res.ok) return null;
-    const data = await res.json();
-    const rawCoords = data?.routes?.[0]?.geometry?.coordinates;
-    if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
+      if (res.status === 429 && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 400));
+        continue;
+      }
+      if (!res.ok) return null;
+      const data = await res.json();
+      const rawCoords = data?.routes?.[0]?.geometry?.coordinates;
+      if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
 
-    const roadCoords: [number, number][] = rawCoords.map((c: [number, number]) => [
-      parseFloat(c[1].toFixed(6)),
-      parseFloat(c[0].toFixed(6)),
-    ]);
+      const roadCoords: [number, number][] = rawCoords.map((c: [number, number]) => [
+        parseFloat(c[1].toFixed(6)),
+        parseFloat(c[0].toFixed(6)),
+      ]);
 
-    // Sanity check: reject extreme off-network detours compared to direct path sum
-    const directSum = calculateCumulativeDistanceKm(waypoints);
-    const roadSum = calculateCumulativeDistanceKm(roadCoords);
-    if (directSum > 1 && roadSum > directSum * 6 && roadSum - directSum > 25) {
+      // Sanity check: reject extreme off-network detours compared to direct path sum
+      const directSum = calculateCumulativeDistanceKm(waypoints);
+      const roadSum = calculateCumulativeDistanceKm(roadCoords);
+      if (directSum > 1 && roadSum > directSum * 6 && roadSum - directSum > 25) {
+        return null;
+      }
+
+      return roadCoords;
+    } catch (_) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
       return null;
     }
-
-    return roadCoords;
-  } catch (_) {
-    return null;
   }
+  return null;
 }
 
 function fetchGoogleDirectionsSegment(waypoints: [number, number][]): Promise<[number, number][] | null> {
@@ -289,10 +300,10 @@ async function snapChunkToRoad(chunk: [number, number][]): Promise<[number, numb
   if (chunk.length < 2) return chunk;
 
   const osrm = await fetchOsrmRoadSegment(chunk);
-  if (osrm && osrm.length >= chunk.length) return osrm;
+  if (osrm && osrm.length >= 2) return osrm;
 
   const gdir = await fetchGoogleDirectionsSegment(chunk);
-  if (gdir && gdir.length >= chunk.length) return gdir;
+  if (gdir && gdir.length >= 2) return gdir;
 
   // If multi-point chunk failed as a whole, snap pairwise so working hops still follow roads
   if (chunk.length > 2) {
@@ -309,8 +320,8 @@ async function snapChunkToRoad(chunk: [number, number][]): Promise<[number, numb
 }
 
 /**
- * Snaps EVERY sparse segment (> 120m gap) onto real driving roads using OSRM with Google Directions fallback,
- * while preserving dense GPS breadcrumbs (<= 120m) verbatim. Eliminates straight lines on Excel & custom routes.
+ * Snaps EVERY sparse segment (> 80m gap) onto real driving roads using OSRM with Google Directions fallback,
+ * while preserving dense GPS breadcrumbs (<= 80m) verbatim. Eliminates straight lines on Excel & custom routes.
  */
 export async function enhanceRouteWithRoadGeometry(
   inputPoints: [number, number][]
@@ -329,7 +340,7 @@ export async function enhanceRouteWithRoadGeometry(
   }
   if (cleaned.length < 2) return inputPoints;
 
-  const GAP_THRESHOLD_KM = 0.12; // 120 meters: snap anything wider along real roads
+  const GAP_THRESHOLD_KM = 0.08; // 80 meters: snap anything wider along real roads
   const CHUNK_SIZE = 20;
 
   type SegmentTask =
@@ -369,13 +380,13 @@ export async function enhanceRouteWithRoadGeometry(
     return cleaned;
   }
 
-  // Run sparse road-snapping chunks with bounded concurrency (3 at a time)
+  // Run sparse road-snapping chunks with bounded concurrency (2 at a time)
   const results = new Array<[number, number][]>(tasks.length);
   const sparseIndices = tasks
     .map((t, idx) => (t.kind === 'sparse' ? idx : -1))
     .filter((idx) => idx >= 0);
 
-  const CONCURRENCY = 3;
+  const CONCURRENCY = 2;
   for (let start = 0; start < sparseIndices.length; start += CONCURRENCY) {
     const batch = sparseIndices.slice(start, start + CONCURRENCY);
     await Promise.all(

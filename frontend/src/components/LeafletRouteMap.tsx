@@ -617,22 +617,8 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
         .filter((c): c is [number, number] => c !== null && !isNaN(c[0]) && !isNaN(c[1]));
       if (rawValidCoords.length < 2) return;
 
-      // Simplify very dense polylines when interactive dragging is enabled so control vertices are easy to drag
-      let validCoords = rawValidCoords;
-      if (!hideEditTools && isDraggableRoute && isSelected && !isTrimMode && rawValidCoords.length > 45) {
-        const targetPts = 36;
-        const step = Math.ceil(rawValidCoords.length / targetPts);
-        const sampled: [number, number][] = [];
-        for (let i = 0; i < rawValidCoords.length; i += step) {
-          sampled.push(rawValidCoords[i]);
-        }
-        const lastPt = rawValidCoords[rawValidCoords.length - 1];
-        if (sampled[sampled.length - 1][0] !== lastPt[0] || sampled[sampled.length - 1][1] !== lastPt[1]) {
-          sampled.push(lastPt);
-        }
-        validCoords = sampled;
-      }
-
+      // Always render 100% accurate full road geometry (never decimate the drawn polyline!)
+      const validCoords = rawValidCoords;
       const latLngs = validCoords.map(c => L.latLng(c[0], c[1]));
 
       if (isSelected) {
@@ -667,9 +653,43 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
 
       polyline.addTo(group);
 
-      // Draggable Vertex & Midpoint Handles along Polyline (matches Google Maps editable polyline UX)
+      // Draggable Control Handles along Full Road Polyline (preserves 100% road curves while allowing drag modification)
       if (!hideEditTools && isDraggableRoute && isSelected && !isTrimMode && validCoords.length >= 2) {
         const workingCoords: [number, number][] = validCoords.map(pt => [pt[0], pt[1]]);
+        const maxHandles = 36;
+        const controlIndices: number[] = [];
+        if (workingCoords.length <= maxHandles) {
+          for (let i = 0; i < workingCoords.length; i++) controlIndices.push(i);
+        } else {
+          const step = (workingCoords.length - 1) / (maxHandles - 1);
+          for (let h = 0; h < maxHandles - 1; h++) controlIndices.push(Math.round(h * step));
+          controlIndices.push(workingCoords.length - 1);
+        }
+
+        const applySmoothSegmentDrag = (
+          baseSnapshot: [number, number][],
+          leftIdx: number,
+          centerIdx: number,
+          rightIdx: number,
+          dLat: number,
+          dLng: number
+        ) => {
+          for (let k = leftIdx; k <= rightIdx; k++) {
+            let weight = 0;
+            if (k === centerIdx) {
+              weight = 1;
+            } else if (k < centerIdx && centerIdx > leftIdx) {
+              weight = (k - leftIdx) / (centerIdx - leftIdx);
+            } else if (k > centerIdx && rightIdx > centerIdx) {
+              weight = (rightIdx - k) / (rightIdx - centerIdx);
+            }
+            workingCoords[k] = [
+              parseFloat((baseSnapshot[k][0] + dLat * weight).toFixed(6)),
+              parseFloat((baseSnapshot[k][1] + dLng * weight).toFixed(6)),
+            ];
+          }
+        };
+
         const emitDraggedUpdate = () => {
           const updatedDistKm = calculateCumulativeDistanceKm(workingCoords);
           const updatedTimeMins = calculateDurationMinutes(updatedDistKm, 45);
@@ -697,56 +717,80 @@ export const LeafletRouteMap: React.FC<LeafletRouteMapProps> = ({
           iconAnchor: [5, 5]
         });
 
-        workingCoords.forEach((pt, idx) => {
+        controlIndices.forEach((cIdx, hPos) => {
+          const pt = workingCoords[cIdx];
           const vMarker = L.marker([pt[0], pt[1]], {
             draggable: true,
             icon: vertexIcon,
             zIndexOffset: 500
           });
           vMarker.bindTooltip('Drag point to modify route • Right-click to remove', { direction: 'top', opacity: 0.9 });
+          let dragBaseSnapshot: [number, number][] | null = null;
+          let origPt: [number, number] = pt;
+          vMarker.on('dragstart', () => {
+            dragBaseSnapshot = workingCoords.map(p => [p[0], p[1]]);
+            origPt = [...dragBaseSnapshot[cIdx]] as [number, number];
+          });
           vMarker.on('drag', (ev: any) => {
+            if (!dragBaseSnapshot) return;
             const ll = ev.target.getLatLng();
-            workingCoords[idx] = [parseFloat(ll.lat.toFixed(6)), parseFloat(ll.lng.toFixed(6))];
+            const leftIdx = hPos > 0 ? controlIndices[hPos - 1] : 0;
+            const rightIdx = hPos < controlIndices.length - 1 ? controlIndices[hPos + 1] : workingCoords.length - 1;
+            applySmoothSegmentDrag(dragBaseSnapshot, leftIdx, cIdx, rightIdx, ll.lat - origPt[0], ll.lng - origPt[1]);
             const updatedLatLngs = workingCoords.map(c => L.latLng(c[0], c[1]));
             polyline.setLatLngs(updatedLatLngs);
             if (glow) glow.setLatLngs(updatedLatLngs);
           });
           vMarker.on('dragend', () => {
+            dragBaseSnapshot = null;
             emitDraggedUpdate();
           });
           vMarker.on('contextmenu', () => {
             if (workingCoords.length > 2) {
-              workingCoords.splice(idx, 1);
+              workingCoords.splice(cIdx, 1);
               emitDraggedUpdate();
             }
           });
           vMarker.addTo(group);
 
-          // Add midpoint handle between consecutive vertices to bend route into new shapes
-          if (idx < workingCoords.length - 1) {
-            const nextPt = workingCoords[idx + 1];
-            const midLat = parseFloat(((pt[0] + nextPt[0]) / 2).toFixed(6));
-            const midLng = parseFloat(((pt[1] + nextPt[1]) / 2).toFixed(6));
-            const mMarker = L.marker([midLat, midLng], {
+          // Add midpoint handle between consecutive control points to bend route into new shapes
+          if (hPos < controlIndices.length - 1) {
+            const nextCIdx = controlIndices[hPos + 1];
+            const midSegIdx = Math.floor((cIdx + nextCIdx) / 2);
+            const midCoord = workingCoords[midSegIdx] || [
+              (pt[0] + workingCoords[nextCIdx][0]) / 2,
+              (pt[1] + workingCoords[nextCIdx][1]) / 2,
+            ];
+            const mMarker = L.marker([midCoord[0], midCoord[1]], {
               draggable: true,
               icon: midpointIcon,
               zIndexOffset: 450
             });
             mMarker.bindTooltip('Drag to bend route', { direction: 'top', opacity: 0.85 });
-            let insertedIndex = -1;
+            let midBaseSnapshot: [number, number][] | null = null;
+            let midCenterIdx = midSegIdx;
+            let midOrig: [number, number] = [midCoord[0], midCoord[1]];
             mMarker.on('dragstart', () => {
-              insertedIndex = idx + 1;
-              workingCoords.splice(insertedIndex, 0, [midLat, midLng]);
+              if (nextCIdx - cIdx <= 1) {
+                workingCoords.splice(cIdx + 1, 0, [midCoord[0], midCoord[1]]);
+                midCenterIdx = cIdx + 1;
+              } else {
+                midCenterIdx = midSegIdx;
+              }
+              midBaseSnapshot = workingCoords.map(p => [p[0], p[1]]);
+              midOrig = [...midBaseSnapshot[midCenterIdx]] as [number, number];
             });
             mMarker.on('drag', (ev: any) => {
-              if (insertedIndex < 0) return;
+              if (!midBaseSnapshot) return;
               const ll = ev.target.getLatLng();
-              workingCoords[insertedIndex] = [parseFloat(ll.lat.toFixed(6)), parseFloat(ll.lng.toFixed(6))];
+              const rBound = nextCIdx - cIdx <= 1 ? nextCIdx + 1 : nextCIdx;
+              applySmoothSegmentDrag(midBaseSnapshot, cIdx, midCenterIdx, rBound, ll.lat - midOrig[0], ll.lng - midOrig[1]);
               const updatedLatLngs = workingCoords.map(c => L.latLng(c[0], c[1]));
               polyline.setLatLngs(updatedLatLngs);
               if (glow) glow.setLatLngs(updatedLatLngs);
             });
             mMarker.on('dragend', () => {
+              midBaseSnapshot = null;
               emitDraggedUpdate();
             });
             mMarker.addTo(group);
