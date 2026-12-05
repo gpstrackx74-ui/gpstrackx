@@ -1274,9 +1274,10 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
           for (let i = 0; i < stopsCount; i++) {
             const ratio = (i + 1) / (stopsCount + 1);
             const pIdx = Math.min(displayPolyline.length - 1, Math.max(0, Math.floor(displayPolyline.length * ratio)));
+            const vIdx = Math.min(validPoints.length - 1, Math.max(0, Math.floor(validPoints.length * ratio)));
             const pt = displayPolyline[pIdx] || [start.lat, start.lng];
-            const ptName = validPoints[pIdx]?.name && !validPoints[pIdx].name.startsWith('Point #') && !validPoints[pIdx].name.startsWith('Leg #')
-              ? validPoints[pIdx].name
+            const ptName = validPoints[vIdx]?.name && !validPoints[vIdx].name.startsWith('Point #') && !validPoints[vIdx].name.startsWith('Leg #')
+              ? validPoints[vIdx].name
               : `Transit Halt #${i + 1}`;
             autoStops.push({
               id: i + 1,
@@ -2595,6 +2596,12 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
         tollGates: r.tollGates
       }));
 
+      const totalFee = computeTotalTruckToll(allTolls);
+      const isManualRoute =
+        !isExcelRouteActive ||
+        selectedRoute.id.startsWith('custom-manual-') ||
+        allTolls.some(t => Boolean(t.is_manual));
+
       await api.saveRoute({
         vehicle_id: parseInt(selectedVehicleId),
         assigned_user_id: allotUserId ? parseInt(allotUserId) : undefined,
@@ -2617,8 +2624,13 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
         trip_date: tripDate,
         end_trip_date: endTripDate,
         start_trip_time: startTripTime,
-        end_trip_time: endTripTime
-      });
+        end_trip_time: endTripTime,
+        total_toll_fee: totalFee,
+        stoppages_count: stoppages.length,
+        toll_gates_count: allTolls.length,
+        is_manual_route: isManualRoute,
+        axle_type: selectedAxle
+      } as any);
 
       setSaveSuccess(true);
       setTimeout(() => {

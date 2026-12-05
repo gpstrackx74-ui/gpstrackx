@@ -160,99 +160,238 @@ export function addNaturalTelematicsTexture(
   return pts;
 }
 
+function haversineKm(p1: [number, number], p2: [number, number]): number {
+  const R = 6371;
+  const dLat = ((p2[0] - p1[0]) * Math.PI) / 180;
+  const dLon = ((p2[1] - p1[1]) * Math.PI) / 180;
+  const lat1 = (p1[0] * Math.PI) / 180;
+  const lat2 = (p2[0] * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function appendDeduped(target: [number, number][], points: [number, number][]) {
+  for (const pt of points) {
+    const lat = parseFloat(Number(pt[0]).toFixed(6));
+    const lng = parseFloat(Number(pt[1]).toFixed(6));
+    if (!isFinite(lat) || !isFinite(lng)) continue;
+    const prev = target[target.length - 1];
+    if (prev && Math.abs(prev[0] - lat) < 0.00001 && Math.abs(prev[1] - lng) < 0.00001) {
+      continue;
+    }
+    target.push([lat, lng]);
+  }
+}
+
+async function fetchOsrmRoadSegment(waypoints: [number, number][]): Promise<[number, number][] | null> {
+  if (waypoints.length < 2) return null;
+  try {
+    const coordStr = waypoints.map((p) => `${p[1]},${p[0]}`).join(';');
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 9000);
+
+    const res = await fetch(
+      `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&continue_straight=true`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timeoutId);
+
+    if (!res.ok) return null;
+    const data = await res.json();
+    const rawCoords = data?.routes?.[0]?.geometry?.coordinates;
+    if (!Array.isArray(rawCoords) || rawCoords.length < 2) return null;
+
+    const roadCoords: [number, number][] = rawCoords.map((c: [number, number]) => [
+      parseFloat(c[1].toFixed(6)),
+      parseFloat(c[0].toFixed(6)),
+    ]);
+
+    // Sanity check: reject extreme off-network detours compared to direct path sum
+    const directSum = calculateCumulativeDistanceKm(waypoints);
+    const roadSum = calculateCumulativeDistanceKm(roadCoords);
+    if (directSum > 1 && roadSum > directSum * 6 && roadSum - directSum > 25) {
+      return null;
+    }
+
+    return roadCoords;
+  } catch (_) {
+    return null;
+  }
+}
+
+function fetchGoogleDirectionsSegment(waypoints: [number, number][]): Promise<[number, number][] | null> {
+  return new Promise((resolve) => {
+    const gmaps = (window as any)?.google?.maps;
+    if (!gmaps?.DirectionsService || waypoints.length < 2 || waypoints.length > 25) {
+      resolve(null);
+      return;
+    }
+    try {
+      const ds = new gmaps.DirectionsService();
+      const origin = new gmaps.LatLng(waypoints[0][0], waypoints[0][1]);
+      const destination = new gmaps.LatLng(waypoints[waypoints.length - 1][0], waypoints[waypoints.length - 1][1]);
+      const mids = waypoints.slice(1, -1).map((p) => ({
+        location: new gmaps.LatLng(p[0], p[1]),
+        stopover: false,
+      }));
+
+      ds.route(
+        {
+          origin,
+          destination,
+          waypoints: mids,
+          travelMode: gmaps.TravelMode.DRIVING,
+          optimizeWaypoints: false,
+        },
+        (res: any, status: any) => {
+          if (status === 'OK' && res?.routes?.[0]) {
+            const route = res.routes[0];
+            const detailed: [number, number][] = [];
+            if (Array.isArray(route.legs)) {
+              for (const leg of route.legs) {
+                if (Array.isArray(leg.steps)) {
+                  for (const step of leg.steps) {
+                    if (Array.isArray(step.path)) {
+                      for (const pt of step.path) {
+                        detailed.push([parseFloat(pt.lat().toFixed(6)), parseFloat(pt.lng().toFixed(6))]);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (detailed.length >= 2) {
+              resolve(detailed);
+              return;
+            }
+            if (Array.isArray(route.overview_path) && route.overview_path.length >= 2) {
+              resolve(
+                route.overview_path.map((pt: any) => [
+                  parseFloat(pt.lat().toFixed(6)),
+                  parseFloat(pt.lng().toFixed(6)),
+                ])
+              );
+              return;
+            }
+          }
+          resolve(null);
+        }
+      );
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+async function snapChunkToRoad(chunk: [number, number][]): Promise<[number, number][]> {
+  if (chunk.length < 2) return chunk;
+
+  const osrm = await fetchOsrmRoadSegment(chunk);
+  if (osrm && osrm.length >= chunk.length) return osrm;
+
+  const gdir = await fetchGoogleDirectionsSegment(chunk);
+  if (gdir && gdir.length >= chunk.length) return gdir;
+
+  // If multi-point chunk failed as a whole, snap pairwise so working hops still follow roads
+  if (chunk.length > 2) {
+    const stitched: [number, number][] = [];
+    for (let i = 0; i < chunk.length - 1; i++) {
+      const pair: [number, number][] = [chunk[i], chunk[i + 1]];
+      const hop = (await fetchOsrmRoadSegment(pair)) || (await fetchGoogleDirectionsSegment(pair));
+      appendDeduped(stitched, hop && hop.length >= 2 ? hop : pair);
+    }
+    return stitched;
+  }
+
+  return chunk;
+}
+
 /**
- * Snaps sparse waypoints to real road geometry using OSRM where gaps exist (> 300m),
- * or applies organic road curvature interpolation so lines never cut straight across fields.
+ * Snaps EVERY sparse segment (> 120m gap) onto real driving roads using OSRM with Google Directions fallback,
+ * while preserving dense GPS breadcrumbs (<= 120m) verbatim. Eliminates straight lines on Excel & custom routes.
  */
 export async function enhanceRouteWithRoadGeometry(
   inputPoints: [number, number][]
 ): Promise<[number, number][]> {
   if (!inputPoints || inputPoints.length < 2) return inputPoints;
 
-  // If input points are already dense telematic breadcrumbs (> 300 points),
-  // retain 100% of authentic breadcrumbs with zero distortion!
-  if (inputPoints.length >= 250) {
-    return inputPoints;
-  }
-
-  // Check if any consecutive gaps are large (> ~350m)
-  let hasLargeGap = false;
-  for (let i = 0; i < inputPoints.length - 1; i++) {
-    const p1 = inputPoints[i];
-    const p2 = inputPoints[i + 1];
-    const distKm = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * 111;
-    if (distKm > 0.35) {
-      hasLargeGap = true;
-      break;
+  // 1. Clean out near-duplicate points (< 5m)
+  const cleaned: [number, number][] = [];
+  for (const pt of inputPoints) {
+    const lat = Number(pt[0]);
+    const lng = Number(pt[1]);
+    if (!isFinite(lat) || !isFinite(lng)) continue;
+    if (cleaned.length === 0 || haversineKm(cleaned[cleaned.length - 1], [lat, lng]) >= 0.005) {
+      cleaned.push([parseFloat(lat.toFixed(6)), parseFloat(lng.toFixed(6))]);
     }
   }
+  if (cleaned.length < 2) return inputPoints;
 
-  if (!hasLargeGap) {
-    return inputPoints;
-  }
+  const GAP_THRESHOLD_KM = 0.12; // 120 meters: snap anything wider along real roads
+  const CHUNK_SIZE = 20;
 
-  // Attempt road snapping via OSRM if waypoint count is manageable (<= 25 waypoints)
-  try {
-    const waypointsSample = inputPoints.length <= 25 
-      ? inputPoints 
-      : sampleWaypoints(inputPoints, 22);
+  type SegmentTask =
+    | { kind: 'dense'; points: [number, number][] }
+    | { kind: 'sparse'; points: [number, number][] };
 
-    const coordStr = waypointsSample.map(p => `${p[1]},${p[0]}`).join(';');
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
+  const tasks: SegmentTask[] = [];
+  let i = 0;
 
-    const res = await fetch(
-      `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timeoutId);
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.routes?.[0]?.geometry?.coordinates?.length > 10) {
-        const roadCoords: [number, number][] = data.routes[0].geometry.coordinates.map(
-          (c: [number, number]) => [parseFloat(c[1].toFixed(6)), parseFloat(c[0].toFixed(6))]
-        );
-        return roadCoords;
+  while (i < cleaned.length - 1) {
+    const isGap = haversineKm(cleaned[i], cleaned[i + 1]) > GAP_THRESHOLD_KM;
+    if (!isGap) {
+      const densePts: [number, number][] = [cleaned[i]];
+      while (i < cleaned.length - 1 && haversineKm(cleaned[i], cleaned[i + 1]) <= GAP_THRESHOLD_KM) {
+        densePts.push(cleaned[i + 1]);
+        i++;
       }
-    }
-  } catch (e) {
-    // Network or timeout: fallback to client-side natural curve smoothing
-  }
-
-  // Fallback: smooth client-side natural road curvature interpolation for large gaps
-  const refined: [number, number][] = [];
-  for (let i = 0; i < inputPoints.length - 1; i++) {
-    const p1 = inputPoints[i];
-    const p2 = inputPoints[i + 1];
-    const distKm = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) * 111;
-
-    if (distKm > 0.35 && distKm < 25) {
-      const steps = Math.min(12, Math.max(4, Math.round(distKm * 3)));
-      const curve = addNaturalTelematicsTexture(p1, p2, steps);
-      // Add all except the last point (which will be added as p1 of next pair)
-      for (let j = 0; j < curve.length - 1; j++) {
-        refined.push(curve[j]);
-      }
+      tasks.push({ kind: 'dense', points: densePts });
     } else {
-      refined.push(p1);
+      const sparsePts: [number, number][] = [cleaned[i]];
+      while (i < cleaned.length - 1 && haversineKm(cleaned[i], cleaned[i + 1]) > GAP_THRESHOLD_KM) {
+        sparsePts.push(cleaned[i + 1]);
+        i++;
+      }
+      // Split large sparse runs into overlapping 20-point chunks for high-fidelity road routing
+      for (let c = 0; c < sparsePts.length - 1; c += CHUNK_SIZE - 1) {
+        const chunk = sparsePts.slice(c, Math.min(sparsePts.length, c + CHUNK_SIZE));
+        if (chunk.length >= 2) {
+          tasks.push({ kind: 'sparse', points: chunk });
+        }
+      }
     }
   }
-  refined.push(inputPoints[inputPoints.length - 1]);
 
-  return refined;
-}
-
-function sampleWaypoints(pts: [number, number][], maxPoints: number): [number, number][] {
-  if (pts.length <= maxPoints) return pts;
-  const result: [number, number][] = [pts[0]];
-  const step = (pts.length - 1) / (maxPoints - 1);
-  for (let i = 1; i < maxPoints - 1; i++) {
-    const idx = Math.round(i * step);
-    result.push(pts[idx]);
+  const sparseTasks = tasks.filter((t) => t.kind === 'sparse');
+  if (sparseTasks.length === 0) {
+    return cleaned;
   }
-  result.push(pts[pts.length - 1]);
-  return result;
+
+  // Run sparse road-snapping chunks with bounded concurrency (3 at a time)
+  const results = new Array<[number, number][]>(tasks.length);
+  const sparseIndices = tasks
+    .map((t, idx) => (t.kind === 'sparse' ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  const CONCURRENCY = 3;
+  for (let start = 0; start < sparseIndices.length; start += CONCURRENCY) {
+    const batch = sparseIndices.slice(start, start + CONCURRENCY);
+    await Promise.all(
+      batch.map(async (idx) => {
+        results[idx] = await snapChunkToRoad(tasks[idx].points);
+      })
+    );
+  }
+
+  const finalCoords: [number, number][] = [];
+  for (let idx = 0; idx < tasks.length; idx++) {
+    const pts = tasks[idx].kind === 'dense' ? tasks[idx].points : results[idx] || tasks[idx].points;
+    appendDeduped(finalCoords, pts);
+  }
+
+  return finalCoords.length >= 2 ? finalCoords : cleaned;
 }
 
 /**

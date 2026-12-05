@@ -280,7 +280,8 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0) {
   if (isNaN(baseDate.getTime())) {
     baseDate = new Date();
   }
-  return baseDate.toISOString().replace('T', ' ').substring(0, 19);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${baseDate.getFullYear()}-${pad2(baseDate.getMonth() + 1)}-${pad2(baseDate.getDate())} ${pad2(baseDate.getHours())}:${pad2(baseDate.getMinutes())}:${pad2(baseDate.getSeconds())}`;
 }
 
 module.exports = {
