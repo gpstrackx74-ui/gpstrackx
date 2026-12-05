@@ -2722,8 +2722,12 @@ function generateFastagBillsForRoute({
   start_trip_time,
   end_trip_time,
   estimated_travel_time_min,
+  overview_polyline,
   start_lat,
   start_lng,
+  end_lat,
+  end_lng,
+  total_distance_km,
   is_manual_route,
   axle_type
 }) {
@@ -2768,9 +2772,51 @@ function generateFastagBillsForRoute({
     '7-axle-plus': 'Oversized Commercial (7+ Axle)'
   };
   const vehicleClassLabel = axleLabelMap[axle_type] || 'Commercial Truck (HCV / 3-Axle Truck)';
-  const estMins = Math.max(30, Number(estimated_travel_time_min) || 180);
   const validTollsForBills = toll_gates.filter(t => Number(t.charges) > 0 || t.is_manual);
   if (validTollsForBills.length === 0) return;
+
+  // Prepare eligible toll items with resolved tariffs before distance-based scheduling
+  const preparedTolls = [];
+  for (const t of validTollsForBills) {
+    const isManualToll = Boolean(t.is_manual || is_manual_route);
+    if (!isManualToll && hasImportedExcelOnDate) {
+      continue;
+    }
+    const lat = Number(t.lat) || Number(start_lat) || 21.25;
+    const lng = Number(t.lng) || Number(start_lng) || 81.63;
+    const rawPlazaName = String(t.name || '').trim();
+    const tariff = fastagService.getTruckTollTariff(lat, lng, rawPlazaName, axle_type || '3-axle');
+    const plazaName = rawPlazaName || tariff.officialName;
+    const finalAmount = Number(t.charges) > 0 ? Number(t.charges) : tariff.truckRate;
+    if (!finalAmount || finalAmount <= 0) continue;
+
+    preparedTolls.push({
+      ...t,
+      lat,
+      lng,
+      plazaName,
+      finalAmount,
+      tariff,
+      isManualToll
+    });
+  }
+  if (preparedTolls.length === 0) return;
+
+  // Compute realistic crossing timestamps ordered by each toll's route distance inside the trip window
+  const scheduledTolls = fastagService.computeDistanceBasedTollTimestamps({
+    tolls: preparedTolls,
+    overview_polyline,
+    start_lat,
+    start_lng,
+    end_lat,
+    end_lng,
+    total_distance_km,
+    trip_date: effectiveTripDate,
+    end_trip_date: effectiveEndTripDate,
+    start_trip_time: start_trip_time || '08:00 AM',
+    end_trip_time: end_trip_time || null,
+    estimated_travel_time_min
+  });
 
   const insertFastagStmt = db.prepare(`
     INSERT INTO fastag_transactions (
@@ -2781,38 +2827,16 @@ function generateFastagBillsForRoute({
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  validTollsForBills.forEach((t, idx) => {
-    const isManualToll = Boolean(t.is_manual || is_manual_route);
-    if (!isManualToll && hasImportedExcelOnDate) {
-      return;
-    }
-
-    const lat = Number(t.lat) || Number(start_lat) || 21.25;
-    const lng = Number(t.lng) || Number(start_lng) || 81.63;
-    const rawPlazaName = String(t.name || '').trim();
-    const tariff = fastagService.getTruckTollTariff(lat, lng, rawPlazaName, axle_type || '3-axle');
-    const plazaName = rawPlazaName || tariff.officialName;
-    const finalAmount = Number(t.charges) > 0 ? Number(t.charges) : tariff.truckRate;
-    if (!finalAmount || finalAmount <= 0) return;
-
-    const baseOffsetMins = Math.round(((idx + 1) / (validTollsForBills.length + 1)) * estMins);
-    const jitterWindow = Math.max(0, Math.min(18, Math.floor(estMins / (validTollsForBills.length * 4 + 2))));
-    const jitterMins = jitterWindow > 0 ? Math.floor((Math.random() - 0.5) * 2 * jitterWindow) : 0;
-    const offsetMins = Math.max(1, Math.min(estMins - 1, baseOffsetMins + jitterMins));
-    const crossingTime = fastagService.formatCrossingTimestamp(
-      effectiveTripDate,
-      start_trip_time || '08:00 AM',
-      offsetMins,
-      effectiveEndTripDate,
-      end_trip_time || null
-    );
-    const desc = `FasTag Toll Payment at ${plazaName.toUpperCase()}`;
+  scheduledTolls.forEach((scheduled) => {
+    const item = scheduled.toll;
+    const crossingTime = scheduled.crossingTime;
+    const desc = `FasTag Toll Payment at ${item.plazaName.toUpperCase()}`;
 
     const candidateSig = buildFastagSignature({
       vehicle_registration_no: vehicle.registration_no,
       crossing_time: crossingTime,
-      amount: finalAmount,
-      toll_plaza_name: plazaName,
+      amount: item.finalAmount,
+      toll_plaza_name: item.plazaName,
       description: desc
     }, 'minute');
 
@@ -2829,7 +2853,7 @@ function generateFastagBillsForRoute({
     const netcRef = fastagService.generateNetcReference(crossingTime);
     const tagId = fastagService.generateTagId(vehicle.registration_no);
     const balBefore = runningBalance;
-    const balAfter = Math.max(0, balBefore - finalAmount);
+    const balAfter = Math.max(0, balBefore - item.finalAmount);
     runningBalance = balAfter;
 
     insertFastagStmt.run(
@@ -2840,17 +2864,17 @@ function generateFastagBillsForRoute({
       vehicle.registration_no,
       vehicleClassLabel,
       routeId,
-      plazaName,
+      item.plazaName,
       desc,
-      t.highway || tariff.highway,
-      lat,
-      lng,
-      finalAmount,
-      finalAmount,
+      item.highway || item.tariff.highway,
+      item.lat,
+      item.lng,
+      item.finalAmount,
+      item.finalAmount,
       0,
-      tariff.concessionaire,
-      tariff.gstin,
-      isManualToll ? 'Manual Route Toll (FASTag ETC)' : 'Lane 04 - Dedicated FASTag ETC',
+      item.tariff.concessionaire,
+      item.tariff.gstin,
+      item.isManualToll ? 'Manual Route Toll (FASTag ETC)' : 'Lane 04 - Dedicated FASTag ETC',
       'SUCCESS',
       crossingTime,
       balBefore,
@@ -3314,8 +3338,12 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
             start_trip_time: tripItem.sT,
             end_trip_time: tripItem.eT,
             estimated_travel_time_min: durationMin,
+            overview_polyline: polylineStr,
             start_lat,
             start_lng,
+            end_lat,
+            end_lng,
+            total_distance_km: effectiveDistKm,
             is_manual_route: is_manual_route !== undefined ? Boolean(is_manual_route) : toll_gates.some(t => Boolean(t.is_manual)),
             axle_type
           });
@@ -3707,8 +3735,12 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         start_trip_time,
         end_trip_time,
         estimated_travel_time_min,
+        overview_polyline: polylineStr,
         start_lat,
         start_lng,
+        end_lat,
+        end_lng,
+        total_distance_km,
         is_manual_route,
         axle_type
       });
@@ -4900,14 +4932,14 @@ app.use((req, res, next) => {
   res.status(200).json({ status: 'ok', service: 'GpsTrackX Backend API' });
 });
 
-// Repair any previously stored FASTag rows whose crossing_time or transaction_id contains NaN
+// Repair any previously stored FASTag rows whose crossing_time/transaction_id contains NaN
+// OR where a route generated multiple toll rows sharing the exact same minute.
 async function repairCorruptNaNFastagRows() {
   try {
     const broken = db.prepare(`
       SELECT * FROM fastag_transactions
       WHERE crossing_time LIKE '%NaN%' OR transaction_id LIKE '%NaN%' OR netc_reference_no LIKE '%NaN%'
     `).all();
-    if (!broken || broken.length === 0) return;
 
     const updateStmt = db.prepare(`
       UPDATE fastag_transactions
@@ -4915,41 +4947,96 @@ async function repairCorruptNaNFastagRows() {
       WHERE id = ?
     `);
 
-    for (let idx = 0; idx < broken.length; idx++) {
-      const row = broken[idx];
-      let linkedRoute = row.route_id ? db.prepare('SELECT * FROM routes WHERE id = ?').get(row.route_id) : null;
-      if (!linkedRoute && row.vehicle_id) {
-        linkedRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? ORDER BY id DESC LIMIT 1').get(row.vehicle_id);
-      }
-      const tripDate = linkedRoute?.trip_date || (row.created_at ? String(row.created_at).slice(0, 10) : null);
-      const endTripDate = linkedRoute?.end_trip_date || tripDate;
-      const startTime = linkedRoute?.start_trip_time || '08:00 AM';
-      const endTime = linkedRoute?.end_trip_time || '06:00 PM';
-      const estMins = Math.max(30, Number(linkedRoute?.estimated_travel_time_min) || 180);
-      const offsetMins = Math.round(((idx + 1) / (broken.length + 1)) * estMins);
-
-      const cleanTime = (!row.crossing_time || String(row.crossing_time).includes('NaN'))
-        ? fastagService.formatCrossingTimestamp(tripDate, startTime, offsetMins, endTripDate, endTime)
-        : row.crossing_time;
-      const cleanTxnId = (!row.transaction_id || String(row.transaction_id).includes('NaN'))
-        ? fastagService.generateTransactionId(cleanTime)
-        : row.transaction_id;
-      const cleanNetc = (!row.netc_reference_no || String(row.netc_reference_no).includes('NaN'))
-        ? fastagService.generateNetcReference(cleanTime)
-        : row.netc_reference_no;
-
-      updateStmt.run(cleanTime, cleanTxnId, cleanNetc, row.id);
-
-      try {
-        if (supabaseService.isConnected) {
-          await supabaseService.query(
-            `UPDATE fastag_transactions SET crossing_time = $1, transaction_id = $2, netc_reference_no = $3 WHERE transaction_id = $4`,
-            [cleanTime, cleanTxnId, cleanNetc, row.transaction_id]
-          );
+    if (broken && broken.length > 0) {
+      for (let idx = 0; idx < broken.length; idx++) {
+        const row = broken[idx];
+        let linkedRoute = row.route_id ? db.prepare('SELECT * FROM routes WHERE id = ?').get(row.route_id) : null;
+        if (!linkedRoute && row.vehicle_id) {
+          linkedRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? ORDER BY id DESC LIMIT 1').get(row.vehicle_id);
         }
-      } catch (_) {}
+        const tripDate = linkedRoute?.trip_date || (row.created_at ? String(row.created_at).slice(0, 10) : null);
+        const endTripDate = linkedRoute?.end_trip_date || tripDate;
+        const startTime = linkedRoute?.start_trip_time || '08:00 AM';
+        const endTime = linkedRoute?.end_trip_time || '06:00 PM';
+        const estMins = Math.max(30, Number(linkedRoute?.estimated_travel_time_min) || 180);
+        const offsetMins = Math.round(((idx + 1) / (broken.length + 1)) * estMins);
+
+        const cleanTime = (!row.crossing_time || String(row.crossing_time).includes('NaN'))
+          ? fastagService.formatCrossingTimestamp(tripDate, startTime, offsetMins, endTripDate, endTime)
+          : row.crossing_time;
+        const cleanTxnId = (!row.transaction_id || String(row.transaction_id).includes('NaN'))
+          ? fastagService.generateTransactionId(cleanTime)
+          : row.transaction_id;
+        const cleanNetc = (!row.netc_reference_no || String(row.netc_reference_no).includes('NaN'))
+          ? fastagService.generateNetcReference(cleanTime)
+          : row.netc_reference_no;
+
+        updateStmt.run(cleanTime, cleanTxnId, cleanNetc, row.id);
+
+        try {
+          if (supabaseService.isConnected) {
+            await supabaseService.query(
+              `UPDATE fastag_transactions SET crossing_time = $1, transaction_id = $2, netc_reference_no = $3 WHERE transaction_id = $4`,
+              [cleanTime, cleanTxnId, cleanNetc, row.transaction_id]
+            );
+          }
+        } catch (_) {}
+      }
+      console.log(`[FASTag Repair] Repaired ${broken.length} NaN timestamp/txn rows cleanly.`);
     }
-    console.log(`[FASTag Repair] Repaired ${broken.length} NaN timestamp/txn rows cleanly.`);
+
+    // Also repair any route where 2+ toll bills share the exact same crossing minute (e.g. clamped 11:46 PM collisions)
+    const collidingRouteRows = db.prepare(`
+      SELECT route_id
+      FROM fastag_transactions
+      WHERE route_id IS NOT NULL
+      GROUP BY route_id
+      HAVING COUNT(*) >= 2 AND COUNT(*) > COUNT(DISTINCT substr(crossing_time, 1, 16))
+    `).all();
+
+    if (collidingRouteRows && collidingRouteRows.length > 0) {
+      let repairedRoutesCount = 0;
+      const updateTimeStmt = db.prepare('UPDATE fastag_transactions SET crossing_time = ? WHERE id = ?');
+
+      for (const grp of collidingRouteRows) {
+        const linkedRoute = db.prepare('SELECT * FROM routes WHERE id = ?').get(grp.route_id);
+        const routeTxs = db.prepare('SELECT * FROM fastag_transactions WHERE route_id = ? ORDER BY id ASC').all(grp.route_id);
+        if (!routeTxs || routeTxs.length < 2) continue;
+
+        const fallbackDate = linkedRoute?.trip_date || String(routeTxs[0].crossing_time || routeTxs[0].created_at || '').slice(0, 10);
+        const scheduled = fastagService.computeDistanceBasedTollTimestamps({
+          tolls: routeTxs,
+          overview_polyline: linkedRoute?.overview_polyline,
+          start_lat: linkedRoute?.start_lat,
+          start_lng: linkedRoute?.start_lng,
+          end_lat: linkedRoute?.end_lat,
+          end_lng: linkedRoute?.end_lng,
+          total_distance_km: linkedRoute?.total_distance_km,
+          trip_date: fallbackDate,
+          end_trip_date: linkedRoute?.end_trip_date || fallbackDate,
+          start_trip_time: linkedRoute?.start_trip_time || '08:00 AM',
+          end_trip_time: linkedRoute?.end_trip_time || null,
+          estimated_travel_time_min: linkedRoute?.estimated_travel_time_min
+        });
+
+        for (const item of scheduled) {
+          const txRow = item.toll;
+          updateTimeStmt.run(item.crossingTime, txRow.id);
+          try {
+            if (supabaseService.isConnected && txRow.transaction_id) {
+              await supabaseService.query(
+                `UPDATE fastag_transactions SET crossing_time = $1 WHERE transaction_id = $2`,
+                [item.crossingTime, txRow.transaction_id]
+              );
+            }
+          } catch (_) {}
+        }
+        repairedRoutesCount++;
+      }
+      if (repairedRoutesCount > 0) {
+        console.log(`[FASTag Repair] Re-spaced same-minute toll collisions across ${repairedRoutesCount} route(s) using route distances.`);
+      }
+    }
   } catch (err) {
     console.warn('[FASTag Repair Warning]:', err.message);
   }

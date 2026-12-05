@@ -403,12 +403,425 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripD
   return `${targetDate.getFullYear()}-${pad2(targetDate.getMonth() + 1)}-${pad2(targetDate.getDate())} ${pad2(targetDate.getHours())}:${pad2(targetDate.getMinutes())}:${pad2(targetDate.getSeconds())}`;
 }
 
+function formatLocalDateTimeStr(dt) {
+  const d = (dt instanceof Date && !isNaN(dt.getTime())) ? dt : new Date();
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * (Math.PI / 180);
+  const dLng = (lng2 - lng1) * (Math.PI / 180);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * (Math.PI / 180)) *
+      Math.cos(lat2 * (Math.PI / 180)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isValidCoordPair(lat, lng) {
+  const la = Number(lat);
+  const ln = Number(lng);
+  return (
+    Number.isFinite(la) &&
+    Number.isFinite(ln) &&
+    Math.abs(la) > 0.001 &&
+    Math.abs(ln) > 0.001 &&
+    Math.abs(la) <= 90 &&
+    Math.abs(ln) <= 180
+  );
+}
+
+function parsePolylinePoints(overviewPolyline, startLat, startLng, endLat, endLng) {
+  let raw = overviewPolyline;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        raw = JSON.parse(trimmed);
+      } catch (_) {
+        raw = [];
+      }
+    } else {
+      raw = [];
+    }
+  }
+
+  const pts = [];
+  if (Array.isArray(raw)) {
+    for (const p of raw) {
+      let la, ln;
+      if (Array.isArray(p) && p.length >= 2) {
+        la = Number(p[0]);
+        ln = Number(p[1]);
+      } else if (p && typeof p === 'object') {
+        la = Number(p.lat ?? p.latitude);
+        ln = Number(p.lng ?? p.lon ?? p.longitude);
+      }
+      if (isValidCoordPair(la, ln)) {
+        pts.push({ lat: la, lng: ln });
+      }
+    }
+  }
+
+  if (isValidCoordPair(startLat, startLng)) {
+    const sPt = { lat: Number(startLat), lng: Number(startLng) };
+    if (pts.length === 0 || haversineKm(pts[0].lat, pts[0].lng, sPt.lat, sPt.lng) > 1.5) {
+      pts.unshift(sPt);
+    }
+  }
+  if (isValidCoordPair(endLat, endLng)) {
+    const ePt = { lat: Number(endLat), lng: Number(endLng) };
+    if (pts.length === 0 || haversineKm(pts[pts.length - 1].lat, pts[pts.length - 1].lng, ePt.lat, ePt.lng) > 1.5) {
+      pts.push(ePt);
+    }
+  }
+
+  return pts;
+}
+
+/**
+ * Projects each toll onto the route polyline (or start->end corridor) to obtain
+ * its cumulative distance along the route and normalized fraction (0..1).
+ */
+function computeRouteTollProgress(tolls, {
+  overview_polyline,
+  start_lat,
+  start_lng,
+  end_lat,
+  end_lng,
+  total_distance_km
+} = {}) {
+  if (!Array.isArray(tolls) || tolls.length === 0) return [];
+  const N = tolls.length;
+  const poly = parsePolylinePoints(overview_polyline, start_lat, start_lng, end_lat, end_lng);
+
+  // Build cumulative distance array along polyline
+  const cumKm = [0];
+  for (let i = 1; i < poly.length; i++) {
+    cumKm.push(cumKm[i - 1] + haversineKm(poly[i - 1].lat, poly[i - 1].lng, poly[i].lat, poly[i].lng));
+  }
+  const polyTotalKm = cumKm[cumKm.length - 1] || 0;
+  const effectiveRouteKm = Number(total_distance_km) > 0
+    ? Number(total_distance_km)
+    : (polyTotalKm > 0 ? polyTotalKm : N * 85);
+
+  const hasValidGeometry = poly.length >= 2 && polyTotalKm > 0.5;
+  const sLatNum = Number(start_lat);
+  const sLngNum = Number(start_lng);
+
+  const items = tolls.map((toll, origIdx) => {
+    const tLat = Number(toll?.lat);
+    const tLng = Number(toll?.lng);
+    const fallbackFrac = (origIdx + 1) / (N + 1);
+
+    // Check if coordinates are usable and not just exact identical fallback placeholders at start
+    const isPlaceholderAtStart = isValidCoordPair(sLatNum, sLngNum) &&
+      isValidCoordPair(tLat, tLng) &&
+      haversineKm(tLat, tLng, sLatNum, sLngNum) < 0.05 &&
+      N > 1;
+
+    if (!hasValidGeometry || !isValidCoordPair(tLat, tLng) || isPlaceholderAtStart) {
+      return {
+        toll,
+        origIdx,
+        fraction: Math.min(0.95, Math.max(0.05, fallbackFrac)),
+        distFromStartKm: fallbackFrac * effectiveRouteKm,
+        hasExactCoord: false
+      };
+    }
+
+    let bestPerpKm = Infinity;
+    let bestAlongKm = fallbackFrac * polyTotalKm;
+
+    for (let i = 0; i < poly.length - 1; i++) {
+      const a = poly[i];
+      const b = poly[i + 1];
+      const segKm = cumKm[i + 1] - cumKm[i];
+      if (segKm <= 1e-6) continue;
+
+      const midLatRad = ((a.lat + b.lat) * 0.5) * (Math.PI / 180);
+      const cosLat = Math.max(0.1, Math.cos(midLatRad));
+      const ax = a.lng * cosLat;
+      const ay = a.lat;
+      const bx = b.lng * cosLat;
+      const by = b.lat;
+      const px = tLng * cosLat;
+      const py = tLat;
+
+      const dx = bx - ax;
+      const dy = by - ay;
+      const lenSq = dx * dx + dy * dy;
+      let proj = 0;
+      if (lenSq > 1e-12) {
+        proj = ((px - ax) * dx + (py - ay) * dy) / lenSq;
+        if (proj < 0) proj = 0;
+        else if (proj > 1) proj = 1;
+      }
+
+      const closestLat = a.lat + proj * (b.lat - a.lat);
+      const closestLng = a.lng + proj * (b.lng - a.lng);
+      const perpKm = haversineKm(tLat, tLng, closestLat, closestLng);
+
+      if (perpKm < bestPerpKm) {
+        bestPerpKm = perpKm;
+        bestAlongKm = cumKm[i] + proj * segKm;
+      }
+    }
+
+    // If single vertex check beats segment or polyline is short, also clamp nicely inside (0.04, 0.96)
+    const rawFrac = bestAlongKm / polyTotalKm;
+    const clampedFrac = Math.min(0.96, Math.max(0.04, rawFrac));
+    return {
+      toll,
+      origIdx,
+      fraction: clampedFrac,
+      distFromStartKm: clampedFrac * effectiveRouteKm,
+      hasExactCoord: true
+    };
+  });
+
+  // Sort along the route chronologically from start -> destination
+  items.sort((a, b) => {
+    const diff = a.fraction - b.fraction;
+    if (Math.abs(diff) > 1e-4) return diff;
+    return a.origIdx - b.origIdx;
+  });
+
+  // Ensure strictly increasing spacing if two distinct plazas project very close together
+  const minFracStep = Math.min(0.06, 0.7 / (N + 1));
+  for (let i = 1; i < items.length; i++) {
+    if (items[i].fraction - items[i - 1].fraction < minFracStep) {
+      items[i].fraction = Math.min(0.97, items[i - 1].fraction + minFracStep);
+      items[i].distFromStartKm = items[i].fraction * effectiveRouteKm;
+    }
+  }
+  // If pushed past 0.97 on the tail, pull back cleanly preserving gaps
+  if (items.length > 1 && items[items.length - 1].fraction > 0.97) {
+    items[items.length - 1].fraction = 0.97;
+    for (let i = items.length - 2; i >= 0; i--) {
+      if (items[i + 1].fraction - items[i].fraction < minFracStep) {
+        items[i].fraction = Math.max(0.03, items[i + 1].fraction - minFracStep);
+      }
+    }
+    items.forEach(it => { it.distFromStartKm = it.fraction * effectiveRouteKm; });
+  }
+
+  return items;
+}
+
+/**
+ * Computes realistic, non-colliding FASTag toll crossing timestamps based on each toll's
+ * actual route distance, highway truck speed variance, and the trip's loading–unloading window.
+ * Returns items in chronological route order: [{ toll, origIdx, crossingTime, distFromStartKm, fraction }]
+ */
+function computeDistanceBasedTollTimestamps({
+  tolls,
+  overview_polyline,
+  start_lat,
+  start_lng,
+  end_lat,
+  end_lng,
+  total_distance_km,
+  trip_date,
+  end_trip_date,
+  start_trip_time,
+  end_trip_time,
+  estimated_travel_time_min
+} = {}) {
+  if (!Array.isArray(tolls) || tolls.length === 0) return [];
+
+  const progressed = computeRouteTollProgress(tolls, {
+    overview_polyline,
+    start_lat,
+    start_lng,
+    end_lat,
+    end_lng,
+    total_distance_km
+  });
+  const N = progressed.length;
+
+  let startBase = parseDateToLocal(trip_date);
+  if (isNaN(startBase.getTime())) startBase = new Date();
+  const sY = startBase.getFullYear();
+  const sM = startBase.getMonth();
+  const sD = startBase.getDate();
+
+  const startClock = parseClockTime(start_trip_time, 8, 0);
+  const startDt = new Date(sY, sM, sD, startClock.hours, startClock.mins, 0);
+
+  let endBase = (end_trip_date && !String(end_trip_date).includes('NaN'))
+    ? parseDateToLocal(end_trip_date)
+    : new Date(sY, sM, sD);
+  if (isNaN(endBase.getTime())) endBase = new Date(sY, sM, sD);
+  const eY = endBase.getFullYear();
+  const eM = endBase.getMonth();
+  const eD = endBase.getDate();
+
+  const isSameCalendarDay = (sY === eY && sM === eM && sD === eD);
+  const endClock = parseClockTime(end_trip_time, 23, 59);
+  let endDt = new Date(eY, eM, eD, endClock.hours, endClock.mins, 59);
+
+  const poly = parsePolylinePoints(overview_polyline, start_lat, start_lng, end_lat, end_lng);
+  let polyKm = 0;
+  for (let i = 1; i < poly.length; i++) {
+    polyKm += haversineKm(poly[i - 1].lat, poly[i - 1].lng, poly[i].lat, poly[i].lng);
+  }
+  const routeKm = Number(total_distance_km) > 0
+    ? Number(total_distance_km)
+    : (polyKm > 0 ? polyKm : Math.max(80, N * 90));
+
+  // Realistic truck average speed ~38-52 km/h => baseline estimated minutes
+  const defaultDriveMins = Math.max(45, Math.round((routeKm / 44) * 60));
+  const estDriveMins = (Number(estimated_travel_time_min) > 15)
+    ? Number(estimated_travel_time_min)
+    : defaultDriveMins;
+
+  // Guard invalid/tiny same-day windows (e.g. end_trip_time wrapped past midnight on same trip_date)
+  let windowStartMs = startDt.getTime();
+  let windowEndMs = endDt.getTime();
+  if (windowEndMs <= windowStartMs + Math.max(5, N * 2) * 60000) {
+    if (isSameCalendarDay) {
+      const endOfDayMs = new Date(sY, sM, sD, 23, 58, 59).getTime();
+      const startOfDayMs = new Date(sY, sM, sD, 0, 5, 0).getTime();
+      if (endOfDayMs - windowStartMs >= Math.max(20, N * 10) * 60000) {
+        windowEndMs = endOfDayMs;
+      } else {
+        // Trip started very late on same calendar day with no next-day end date: stay strictly on saved date
+        const spanBackMs = Math.min(windowEndMs - startOfDayMs, Math.max(estDriveMins, N * 45) * 60000);
+        windowEndMs = Math.max(endOfDayMs, windowEndMs);
+        windowStartMs = Math.max(startOfDayMs, windowEndMs - spanBackMs);
+      }
+    } else {
+      windowEndMs = windowStartMs + Math.max(estDriveMins, N * 45) * 60000;
+    }
+  }
+
+  const totalWindowMs = Math.max(N * 120000, windowEndMs - windowStartMs);
+  const startBufMs = Math.min(20 * 60000, Math.round(totalWindowMs * 0.04));
+  const endBufMs = Math.min(20 * 60000, Math.round(totalWindowMs * 0.04));
+  const minAllowedMs = windowStartMs + startBufMs;
+  const maxAllowedMs = Math.max(minAllowedMs + Math.max(N * 60000, 60000), windowEndMs - endBufMs);
+  const usableSpanMs = Math.max(60000, maxAllowedMs - minAllowedMs);
+
+  // For multi-day / wide loading-to-unloading windows (e.g. 26h trip on a 350km route),
+  // blend highway drive time with natural transit halts so inter-toll timing looks realistic
+  const estDriveMs = estDriveMins * 60000;
+  let activeStartMs = minAllowedMs;
+  let activeSpanMs = usableSpanMs;
+  if (usableSpanMs > estDriveMs * 1.45 && N >= 1) {
+    const targetSpanMs = Math.min(
+      usableSpanMs,
+      Math.max(estDriveMs * (1.08 + Math.random() * 0.35), usableSpanMs * 0.55)
+    );
+    const slackMs = usableSpanMs - targetSpanMs;
+    const departureSlack = Math.round(slackMs * (0.12 + Math.random() * 0.45));
+    activeStartMs = minAllowedMs + departureSlack;
+    activeSpanMs = targetSpanMs;
+  }
+
+  // Build segments [0 -> f0 -> f1 -> ... -> f(N-1) -> 1] with realistic truck speed variance (±15%)
+  const fracs = progressed.map(p => p.fraction);
+  const segBounds = [0, ...fracs, 1];
+  const rawWeights = [];
+  let weightSum = 0;
+  for (let i = 0; i < segBounds.length - 1; i++) {
+    const df = Math.max(0.02, segBounds[i + 1] - segBounds[i]);
+    const speedFactor = 0.85 + Math.random() * 0.30; // ~0.85x to 1.15x pace variation
+    const w = df / speedFactor;
+    rawWeights.push(w);
+    weightSum += w;
+  }
+
+  // Compute crossing timestamp for each toll cumulatively along the route
+  let cumW = 0;
+  const rawMs = [];
+  for (let i = 0; i < N; i++) {
+    cumW += rawWeights[i];
+    const tMs = activeStartMs + Math.round((cumW / weightSum) * activeSpanMs);
+    rawMs.push(tMs);
+  }
+
+  // Enforce strict minimum chronological gap between tolls so consecutive plazas never share the same minute
+  const avgRoomPerTollMs = usableSpanMs / (N + 1);
+  const targetMinGapMs = usableSpanMs >= N * 180000
+    ? Math.max(180000, Math.min(15 * 60000, Math.floor(avgRoomPerTollMs * 0.35)))
+    : (usableSpanMs >= N * 65000 ? 65000 : Math.floor(usableSpanMs / Math.max(1, N)));
+
+  const timestampsMs = [...rawMs];
+  // Scale first timestamp inside bounds
+  timestampsMs[0] = Math.min(maxAllowedMs - (N - 1) * targetMinGapMs, Math.max(minAllowedMs, timestampsMs[0]));
+
+  for (let i = 1; i < N; i++) {
+    const prevDistKm = progressed[i - 1].distFromStartKm;
+    const currDistKm = progressed[i].distFromStartKm;
+    const interDistKm = Math.max(1, currDistKm - prevDistKm);
+    // At <= 85 km/h max speed, physical minimum travel time between plazas (bounded to fit window)
+    const physicalMinMs = Math.round((interDistKm / 85) * 3600 * 1000);
+    const gapMs = Math.max(targetMinGapMs, Math.min(Math.floor(avgRoomPerTollMs * 0.6), physicalMinMs));
+
+    const minThis = timestampsMs[i - 1] + gapMs;
+    if (timestampsMs[i] < minThis) {
+      timestampsMs[i] = minThis;
+    }
+  }
+
+  // If tail overshot maxAllowedMs, pull backward cleanly preserving minimum distinct separation
+  if (timestampsMs[N - 1] > maxAllowedMs) {
+    timestampsMs[N - 1] = maxAllowedMs - Math.floor(Math.random() * 25000);
+    for (let i = N - 2; i >= 0; i--) {
+      const maxAllowedPrev = timestampsMs[i + 1] - Math.max(65000, targetMinGapMs);
+      if (timestampsMs[i] > maxAllowedPrev) {
+        timestampsMs[i] = Math.max(minAllowedMs + i * 65000, maxAllowedPrev);
+      }
+    }
+  }
+
+  // Final minute-uniqueness & realistic seconds pass (04..56s so never ":00")
+  const usedMinuteKeys = new Set();
+  return progressed.map((item, idx) => {
+    let dt = new Date(timestampsMs[idx]);
+    // Adjust random second (4..56) so it looks organic
+    const randSec = 4 + Math.floor(Math.random() * 53);
+    dt.setSeconds(randSec, 0);
+
+    const fmtMinKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    let mKey = fmtMinKey(dt);
+    let bump = 0;
+    while (usedMinuteKeys.has(mKey) && bump < 30) {
+      bump++;
+      const candidateFwd = new Date(dt.getTime() + bump * 120000);
+      const candidateBack = new Date(dt.getTime() - bump * 120000);
+      if (candidateFwd.getTime() <= windowEndMs && !usedMinuteKeys.has(fmtMinKey(candidateFwd))) {
+        dt = candidateFwd;
+        mKey = fmtMinKey(dt);
+        break;
+      } else if (candidateBack.getTime() >= windowStartMs && !usedMinuteKeys.has(fmtMinKey(candidateBack))) {
+        dt = candidateBack;
+        mKey = fmtMinKey(dt);
+        break;
+      }
+    }
+    usedMinuteKeys.add(mKey);
+
+    return {
+      ...item,
+      crossingTime: formatLocalDateTimeStr(dt)
+    };
+  });
+}
+
 module.exports = {
   KNOWN_TOLL_PLAZAS,
   getTruckTollTariff,
   generateTransactionId,
   generateNetcReference,
   generateTagId,
-  formatCrossingTimestamp
+  formatCrossingTimestamp,
+  computeRouteTollProgress,
+  computeDistanceBasedTollTimestamps
 };
 
