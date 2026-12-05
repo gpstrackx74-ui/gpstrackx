@@ -216,15 +216,35 @@ function getTruckTollTariff(lat, lng, plazaName = '', axle = '3-axle') {
   };
 }
 
+function parseSafeDateArg(dateStr) {
+  if (!dateStr || String(dateStr).includes('NaN')) return new Date();
+  const s = String(dateStr).trim();
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T\s](\d{2}):(\d{2}):(\d{2})/);
+  if (m) {
+    const d = new Date(
+      parseInt(m[1], 10),
+      parseInt(m[2], 10) - 1,
+      parseInt(m[3], 10),
+      parseInt(m[4], 10),
+      parseInt(m[5], 10),
+      parseInt(m[6], 10)
+    );
+    if (!isNaN(d.getTime())) return d;
+  }
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? new Date() : d;
+}
+
 /**
  * Generates an authentic FASTag Transaction ID (15-digit integer matching official FASTag statements)
  * Example: 178545427443280
  */
 function generateTransactionId(dateStr) {
-  const d = dateStr ? new Date(dateStr) : new Date();
+  const d = parseSafeDateArg(dateStr);
   const ts = d.getTime();
+  const safeTs = Number.isFinite(ts) ? ts : Date.now();
   const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-  return `178${String(ts).slice(-8)}${randomSuffix}`;
+  return `178${String(safeTs).slice(-8)}${randomSuffix}`;
 }
 
 /**
@@ -232,7 +252,7 @@ function generateTransactionId(dateStr) {
  * Format: NETCYYYYMMDDXXXXXXXX
  */
 function generateNetcReference(dateStr) {
-  const d = dateStr ? new Date(dateStr) : new Date();
+  const d = parseSafeDateArg(dateStr);
   const year = d.getFullYear();
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -250,24 +270,32 @@ function generateTagId(regNo = 'VEH') {
 }
 
 function parseDateToLocal(tripDate) {
-  if (!tripDate) return new Date();
+  if (!tripDate || String(tripDate).includes('NaN')) return new Date();
+  if (typeof tripDate === 'number' && Number.isFinite(tripDate) && tripDate > 25569) {
+    const d = new Date(Math.round((tripDate - 25569) * 86400 * 1000));
+    if (!isNaN(d.getTime())) {
+      return new Date(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+    }
+  }
   const s = String(tripDate).trim().split('T')[0].split(' ')[0];
   const sep = s.includes('-') ? '-' : (s.includes('/') ? '/' : (s.includes('.') ? '.' : null));
   if (sep) {
-    const parts = s.split(sep).map(p => parseInt(p, 10));
-    if (parts.length === 3 && parts.every(n => !isNaN(n))) {
-      if (String(s.split(sep)[0]).length === 4) {
-        return new Date(parts[0], parts[1] - 1, parts[2]);
+    const rawParts = s.split(sep).map(p => p.trim());
+    const parts = rawParts.map(p => parseInt(p, 10));
+    if (parts.length === 3 && parts.every(n => Number.isFinite(n))) {
+      if (rawParts[0].length === 4) {
+        const d = new Date(parts[0], parts[1] - 1, parts[2]);
+        if (!isNaN(d.getTime())) return d;
       }
       const yr = parts[2] < 100 ? 2000 + parts[2] : parts[2];
-      // Support DD/MM/YYYY or DD-MM-YYYY (with MM/DD guard only if second > 12)
       let day = parts[0];
       let month = parts[1];
       if (month > 12 && day <= 12) {
         day = parts[1];
         month = parts[0];
       }
-      return new Date(yr, month - 1, day);
+      const d = new Date(yr, month - 1, day);
+      if (!isNaN(d.getTime())) return d;
     }
   }
   const parsed = new Date(tripDate);
@@ -277,7 +305,17 @@ function parseDateToLocal(tripDate) {
 function parseClockTime(tripTime, defaultHours = 8, defaultMins = 0) {
   let hours = defaultHours;
   let mins = defaultMins;
-  if (tripTime) {
+  if (typeof tripTime === 'number' && Number.isFinite(tripTime)) {
+    let frac = tripTime > 1 ? tripTime - Math.floor(tripTime) : tripTime;
+    if (frac >= 0 && frac <= 1) {
+      const totalSec = Math.round(frac * 86400);
+      return {
+        hours: Math.floor(totalSec / 3600) % 24,
+        mins: Math.floor((totalSec % 3600) / 60),
+      };
+    }
+  }
+  if (tripTime && !String(tripTime).includes('NaN')) {
     const cleanTime = String(tripTime).trim().toUpperCase();
     const isPM = cleanTime.includes('PM');
     const isAM = cleanTime.includes('AM');
@@ -307,17 +345,18 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripD
   const origMonth = baseDate.getMonth();
   const origDay = baseDate.getDate();
 
+  const safeOffset = Number.isFinite(Number(offsetMinutes)) ? Math.round(Number(offsetMinutes)) : 30;
   const startClock = parseClockTime(tripTime, 8, 0);
   const startDt = new Date(origYear, origMonth, origDay, startClock.hours, startClock.mins, 0);
 
   // Determine upper bound datetime from endTripDate + endTripTime (if provided)
   let endDt = null;
-  if (endTripDate) {
+  if (endTripDate && !String(endTripDate).includes('NaN')) {
     const endBase = parseDateToLocal(endTripDate);
     if (!isNaN(endBase.getTime())) {
       const endClock = parseClockTime(endTripTime, 23, 59);
       endDt = new Date(endBase.getFullYear(), endBase.getMonth(), endBase.getDate(), endClock.hours, endClock.mins, 59);
-      if (endDt.getTime() <= startDt.getTime()) {
+      if (isNaN(endDt.getTime()) || endDt.getTime() <= startDt.getTime()) {
         endDt = new Date(origYear, origMonth, origDay, 23, 59, 59);
       }
     }
@@ -328,9 +367,13 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripD
     origMonth,
     origDay,
     startClock.hours,
-    startClock.mins + offsetMinutes,
+    startClock.mins + safeOffset,
     Math.floor(Math.random() * 60)
   );
+
+  if (isNaN(targetDate.getTime())) {
+    targetDate = new Date(origYear, origMonth, origDay, 12, Math.abs(safeOffset) % 60, Math.floor(Math.random() * 60));
+  }
 
   if (endDt) {
     const minMs = startDt.getTime() + 60000;
@@ -348,8 +391,12 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripD
       targetDate.getDate() !== origDay
     ) {
       targetDate.setFullYear(origYear, origMonth, origDay);
-      targetDate.setHours(23, Math.min(59, Math.max(0, 40 + (offsetMinutes % 19))), Math.floor(Math.random() * 60));
+      targetDate.setHours(23, Math.min(59, Math.max(0, 40 + (Math.abs(safeOffset) % 19))), Math.floor(Math.random() * 60));
     }
+  }
+
+  if (isNaN(targetDate.getTime())) {
+    targetDate = new Date();
   }
 
   const pad2 = (n) => String(n).padStart(2, '0');

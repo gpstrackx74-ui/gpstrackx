@@ -33,7 +33,7 @@ interface ParsedDateTime {
 }
 
 function parseDateParts(str?: string): ParsedDateTime {
-  if (!str) return { sortKey: '0000-00-00', displayDate: 'Unknown Date', timeStr: '--:--' };
+  if (!str || String(str).includes('NaN')) return { sortKey: '0000-00-00', displayDate: 'Unknown Date', timeStr: '--:--' };
   str = String(str).trim();
   let timeStr = '--:--';
   let datePart = str;
@@ -88,33 +88,45 @@ export function formatDurationDate(dateStr?: string): string {
 }
 
 export function formatTableDateTime(crossingTime?: string, createdAt?: string): { dateLine: string; timeLine: string } {
-  const dt = parseDateParts(crossingTime || createdAt);
-  if (!dt.sortKey || dt.sortKey === '0000-00-00') {
-    return { dateLine: dt.displayDate || 'Unknown', timeLine: dt.timeStr || '--:--' };
+  const safeInput = crossingTime && !String(crossingTime).includes('NaN') ? crossingTime : createdAt;
+  const dt = parseDateParts(safeInput);
+  if (!dt.sortKey || dt.sortKey === '0000-00-00' || dt.sortKey.includes('NaN')) {
+    return { dateLine: 'Unknown Date', timeLine: '--:--' };
   }
   const parts = dt.sortKey.split('-');
-  const y = parts[0].slice(-2);
-  const mIdx = parseInt(parts[1], 10) - 1;
-  const d = parseInt(parts[2], 10);
+  const yNum = parseInt(parts[0], 10);
+  const mNum = parseInt(parts[1], 10);
+  const dNum = parseInt(parts[2], 10);
+  if (isNaN(yNum) || isNaN(mNum) || isNaN(dNum)) {
+    return { dateLine: 'Unknown Date', timeLine: '--:--' };
+  }
+  const y = String(yNum).slice(-2);
+  const mIdx = mNum - 1;
   const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const dateLine = `${d} ${shortMonths[mIdx] || ''} ${y}`;
+  const dateLine = `${dNum} ${shortMonths[mIdx] || ''} ${y}`.trim();
 
   let timeLine = dt.timeStr;
   if (timeLine && timeLine.includes(':')) {
     const tParts = timeLine.split(':');
     let h = parseInt(tParts[0], 10);
-    const m = tParts[1].padStart(2, '0');
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    h = h % 12;
-    if (h === 0) h = 12;
-    timeLine = `${String(h).padStart(2, '0')}:${m} ${ampm}`;
+    const m = parseInt(tParts[1], 10);
+    if (!isNaN(h) && !isNaN(m)) {
+      const ampm = h >= 12 ? 'PM' : 'AM';
+      h = h % 12;
+      if (h === 0) h = 12;
+      timeLine = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')} ${ampm}`;
+    } else {
+      timeLine = '--:--';
+    }
   }
   return { dateLine, timeLine };
 }
 
 export function parseDescriptionLines(desc?: string): { line1: string; line2: string } {
   if (!desc) return { line1: 'Issuer Debit Transaction for toll fare -', line2: 'Toll Plaza' };
-  const raw = String(desc).trim();
+  let raw = String(desc).trim();
+  // Clean redundant double prefix (e.g. "FasTag Toll Payment at ISSUER DEBIT TRANSACTION FOR TOLL FARE 345062 - SALIWADA TOLL PLAZA")
+  raw = raw.replace(/^FasTag Toll Payment at\s+(?=ISSUER DEBIT TRANSACTION FOR TOLL FARE)/i, '');
   if (raw.includes('\n')) {
     const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
     if (lines.length >= 2) {
@@ -403,22 +415,26 @@ export const generateFastagStatementPdf = (input: FastagTransaction | FastagStat
   doc.text('0', marginX + colHalf / 2, sBoxY + sHeaderH + 4.8, { align: 'center' });
   doc.text(totalDebit.toLocaleString('en-IN'), marginX + colHalf + colHalf / 2, sBoxY + sHeaderH + 4.8, { align: 'center' });
 
-  // Table Starts on Page 1 (Exactly 12 rows on Page 1, 19 on subsequent pages)
-  const rowH = 13.5;
+  // Table Starts on Page 1 (Dynamic row height prevents text overflow across borders)
   let curY = drawTableHeaders(doc, marginX, 84);
-  let rowsOnCurrentPage = 0;
-  const maxPage1Rows = 12;
-  const maxOtherPageRows = 19;
+  const pageBottomY = 278;
 
   txs.forEach((tx, rowIdx) => {
-    const isPage1 = doc.getNumberOfPages() === 1;
-    const maxRows = isPage1 ? maxPage1Rows : maxOtherPageRows;
+    const descText = tx.description || tx.toll_plaza_name || 'Issuer Debit Transaction for toll fare';
+    const parsedDesc = parseDescriptionLines(descText);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    const maxDescWidth = colW[4] - 5; // 53mm inside 58mm column so text never touches borders
+    const wrappedLine1: string[] = doc.splitTextToSize(parsedDesc.line1 || '', maxDescWidth);
+    const wrappedLine2: string[] = doc.splitTextToSize(parsedDesc.line2 || '', maxDescWidth);
+    const totalDescLines = wrappedLine1.length + wrappedLine2.length;
+    const lineStep = 3.7;
+    const rowH = Math.max(13.5, 4.5 + totalDescLines * lineStep);
 
-    if (rowsOnCurrentPage >= maxRows) {
+    if (curY + rowH > pageBottomY) {
       doc.addPage();
       // On subsequent pages, NO table header - matching RJ22GB7999.pdf
       curY = 20;
-      rowsOnCurrentPage = 0;
     }
 
     // Alternate row background: odd rows white, even rows #F2F2F2 (242, 242, 242)
@@ -439,24 +455,25 @@ export const generateFastagStatementPdf = (input: FastagTransaction | FastagStat
     });
 
     const dt = formatTableDateTime(tx.crossing_time, tx.created_at);
+    const midY = curY + rowH / 2 + 1.0;
 
     // Col 0: Transaction Time (Center aligned)
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8);
     doc.setTextColor(20, 25, 35);
-    doc.text(dt.dateLine, marginX + colW[0] / 2, curY + 5.2, { align: 'center' });
+    doc.text(dt.dateLine, marginX + colW[0] / 2, curY + rowH / 2 - 1.2, { align: 'center' });
     doc.setFontSize(7);
     doc.setTextColor(100, 116, 139);
-    doc.text(dt.timeLine, marginX + colW[0] / 2, curY + 9.5, { align: 'center' });
+    doc.text(dt.timeLine, marginX + colW[0] / 2, curY + rowH / 2 + 3.0, { align: 'center' });
 
     // Col 1: Nature (C/D)
     doc.setFontSize(8);
     doc.setTextColor(20, 25, 35);
-    doc.text('Debit', marginX + colW[0] + colW[1] / 2, curY + 7.5, { align: 'center' });
+    doc.text('Debit', marginX + colW[0] + colW[1] / 2, midY, { align: 'center' });
 
     // Col 2: Amount
     const amtStr = Number(tx.amount || 0).toLocaleString('en-IN');
-    doc.text(amtStr, marginX + colW[0] + colW[1] + colW[2] / 2, curY + 7.5, { align: 'center' });
+    doc.text(amtStr, marginX + colW[0] + colW[1] + colW[2] / 2, midY, { align: 'center' });
 
     // Col 3: Closing Balance
     let balStr = '-';
@@ -464,25 +481,33 @@ export const generateFastagStatementPdf = (input: FastagTransaction | FastagStat
       const balNum = Number(tx.wallet_balance_after);
       balStr = balNum.toLocaleString('en-IN');
     }
-    doc.text(balStr, marginX + colW[0] + colW[1] + colW[2] + colW[3] / 2, curY + 7.5, { align: 'center' });
+    doc.text(balStr, marginX + colW[0] + colW[1] + colW[2] + colW[3] / 2, midY, { align: 'center' });
 
-    // Col 4: Description (2 lines, both centered matching original statement)
-    const descText = tx.description || tx.toll_plaza_name || 'Issuer Debit Transaction for toll fare';
-    const parsedDesc = parseDescriptionLines(descText);
+    // Col 4: Description (Wrapped neatly inside column borders)
     doc.setFontSize(7.5);
     doc.setTextColor(20, 25, 35);
     const descCenterX = marginX + colW[0] + colW[1] + colW[2] + colW[3] + colW[4] / 2;
-    doc.text(parsedDesc.line1, descCenterX, curY + 5.2, { align: 'center' });
-    doc.text(parsedDesc.line2, descCenterX, curY + 9.5, { align: 'center' });
+    const blockHeight = totalDescLines * lineStep;
+    let descStartY = curY + (rowH - blockHeight) / 2 + 2.8;
+    for (const l of wrappedLine1) {
+      doc.text(l, descCenterX, descStartY, { align: 'center' });
+      descStartY += lineStep;
+    }
+    for (const l of wrappedLine2) {
+      doc.text(l, descCenterX, descStartY, { align: 'center' });
+      descStartY += lineStep;
+    }
 
-    // Col 5: Transaction ID (15 digits, pure integer, center aligned, NO DECIMAL POINT)
+    // Col 5: Transaction ID (fit cleanly inside column width)
     const txnIdText = formatTransactionId(tx.transaction_id);
     doc.setFontSize(8);
     doc.setTextColor(20, 25, 35);
-    doc.text(txnIdText, marginX + colW[0] + colW[1] + colW[2] + colW[3] + colW[4] + colW[5] / 2, curY + 7.5, { align: 'center' });
+    doc.text(txnIdText, marginX + colW[0] + colW[1] + colW[2] + colW[3] + colW[4] + colW[5] / 2, midY, {
+      align: 'center',
+      maxWidth: colW[5] - 3
+    });
 
     curY += rowH;
-    rowsOnCurrentPage++;
   });
 
   return doc;

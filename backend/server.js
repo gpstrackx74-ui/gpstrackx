@@ -2948,22 +2948,26 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
       const parts = s.split(sep).map(p => p.trim());
       if (parts.length === 3) {
         if (parts[0].length === 4) {
-          const m = String(parseInt(parts[1], 10)).padStart(2, '0');
-          const d = String(parseInt(parts[2], 10)).padStart(2, '0');
-          return `${parts[0]}-${m}-${d}`;
+          const mNum = parseInt(parts[1], 10);
+          const dNum = parseInt(parts[2], 10);
+          if (!isNaN(mNum) && !isNaN(dNum)) {
+            return `${parts[0]}-${String(mNum).padStart(2, '0')}-${String(dNum).padStart(2, '0')}`;
+          }
         }
         let yr = parts[2];
         if (yr.length === 2) yr = '20' + yr;
-        if (yr.length === 4) {
+        if (yr.length === 4 && /^\d{4}$/.test(yr)) {
           let p0 = parseInt(parts[0], 10);
           let p1 = parseInt(parts[1], 10);
-          let month = p0;
-          let day = p1;
-          if (p0 > 12) {
-            day = p0;
-            month = p1;
+          if (!isNaN(p0) && !isNaN(p1)) {
+            let month = p0;
+            let day = p1;
+            if (p0 > 12) {
+              day = p0;
+              month = p1;
+            }
+            return `${yr}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
           }
-          return `${yr}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
         }
       }
     }
@@ -4896,13 +4900,70 @@ app.use((req, res, next) => {
   res.status(200).json({ status: 'ok', service: 'GpsTrackX Backend API' });
 });
 
+// Repair any previously stored FASTag rows whose crossing_time or transaction_id contains NaN
+async function repairCorruptNaNFastagRows() {
+  try {
+    const broken = db.prepare(`
+      SELECT * FROM fastag_transactions
+      WHERE crossing_time LIKE '%NaN%' OR transaction_id LIKE '%NaN%' OR netc_reference_no LIKE '%NaN%'
+    `).all();
+    if (!broken || broken.length === 0) return;
+
+    const updateStmt = db.prepare(`
+      UPDATE fastag_transactions
+      SET crossing_time = ?, transaction_id = ?, netc_reference_no = ?
+      WHERE id = ?
+    `);
+
+    for (let idx = 0; idx < broken.length; idx++) {
+      const row = broken[idx];
+      let linkedRoute = row.route_id ? db.prepare('SELECT * FROM routes WHERE id = ?').get(row.route_id) : null;
+      if (!linkedRoute && row.vehicle_id) {
+        linkedRoute = db.prepare('SELECT * FROM routes WHERE vehicle_id = ? ORDER BY id DESC LIMIT 1').get(row.vehicle_id);
+      }
+      const tripDate = linkedRoute?.trip_date || (row.created_at ? String(row.created_at).slice(0, 10) : null);
+      const endTripDate = linkedRoute?.end_trip_date || tripDate;
+      const startTime = linkedRoute?.start_trip_time || '08:00 AM';
+      const endTime = linkedRoute?.end_trip_time || '06:00 PM';
+      const estMins = Math.max(30, Number(linkedRoute?.estimated_travel_time_min) || 180);
+      const offsetMins = Math.round(((idx + 1) / (broken.length + 1)) * estMins);
+
+      const cleanTime = (!row.crossing_time || String(row.crossing_time).includes('NaN'))
+        ? fastagService.formatCrossingTimestamp(tripDate, startTime, offsetMins, endTripDate, endTime)
+        : row.crossing_time;
+      const cleanTxnId = (!row.transaction_id || String(row.transaction_id).includes('NaN'))
+        ? fastagService.generateTransactionId(cleanTime)
+        : row.transaction_id;
+      const cleanNetc = (!row.netc_reference_no || String(row.netc_reference_no).includes('NaN'))
+        ? fastagService.generateNetcReference(cleanTime)
+        : row.netc_reference_no;
+
+      updateStmt.run(cleanTime, cleanTxnId, cleanNetc, row.id);
+
+      try {
+        if (supabaseService.isConnected) {
+          await supabaseService.query(
+            `UPDATE fastag_transactions SET crossing_time = $1, transaction_id = $2, netc_reference_no = $3 WHERE transaction_id = $4`,
+            [cleanTime, cleanTxnId, cleanNetc, row.transaction_id]
+          );
+        }
+      } catch (_) {}
+    }
+    console.log(`[FASTag Repair] Repaired ${broken.length} NaN timestamp/txn rows cleanly.`);
+  } catch (err) {
+    console.warn('[FASTag Repair Warning]:', err.message);
+  }
+}
+
 // Start Server - bind to 0.0.0.0 for Cloud containers (Render / Railway)
 const server = app.listen(PORT, '0.0.0.0', async () => {
   console.log(`[GpsTrackX Server] Running on http://0.0.0.0:${PORT}`);
   posthogLogger.emitLog('info', `GpsTrackX Backend started on port ${PORT}`, { port: PORT });
+  await repairCorruptNaNFastagRows();
   // Hydrate persistent cloud data from Supabase into SQLite on boot
   try {
     await supabaseService.syncFromSupabaseToSqlite(db);
+    await repairCorruptNaNFastagRows();
   } catch (err) {
     console.error('[Startup Hydration Warning]:', err.message);
   }

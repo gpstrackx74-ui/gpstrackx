@@ -1081,8 +1081,8 @@ export const FastagBilling: React.FC = () => {
                                 {balStr}
                               </td>
 
-                              {/* Description (Center aligned 2 lines) */}
-                              <td className="py-2 px-3 border-r border-slate-200 text-center leading-tight">
+                              {/* Description (Center aligned, wrapped cleanly) */}
+                              <td className="py-2 px-3 border-r border-slate-200 text-center leading-tight max-w-[260px] break-words">
                                 <div className="text-slate-900 font-medium">{desc.line1}</div>
                                 <div className="text-slate-800 font-normal">{desc.line2}</div>
                               </td>
