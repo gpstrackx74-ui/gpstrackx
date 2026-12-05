@@ -43,13 +43,27 @@ const supabaseService = {
     }
   },
 
+  // Ensure user columns exist in Supabase
+  async ensureUsersColumns() {
+    if (!pool) return;
+    try {
+      await pool.query(`
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS show_fastag_tab INTEGER DEFAULT 1;
+      `);
+    } catch (e) { }
+  },
+
   // Sync new/updated user to Supabase (updates in-place by old/new email or matching id without ID collisions)
   async syncUser(user) {
     if (!pool || !user || !user.email) return;
     try {
+      await this.ensureUsersColumns();
       const cleanEmail = String(user.email).trim().toLowerCase();
       const prevEmail = user.previousEmail ? String(user.previousEmail).trim().toLowerCase() : null;
       const phoneVal = user.phone !== undefined && user.phone !== null && String(user.phone).trim() !== '' ? String(user.phone).trim() : null;
+      const showFastagVal = (user.show_fastag_tab !== undefined && user.show_fastag_tab !== null)
+        ? (user.show_fastag_tab === true || Number(user.show_fastag_tab) === 1 ? 1 : 0)
+        : null;
 
       let existingRow = null;
       if (prevEmail && prevEmail !== cleanEmail) {
@@ -70,8 +84,9 @@ const supabaseService = {
             phone = $4,
             role = $5,
             status = $6,
-            company_name = COALESCE($7, company_name)
-          WHERE id = $8
+            company_name = COALESCE($7, company_name),
+            show_fastag_tab = COALESCE($8, show_fastag_tab)
+          WHERE id = $9
           RETURNING id
         `, [
           user.name,
@@ -81,6 +96,7 @@ const supabaseService = {
           user.role || 'user',
           user.status || 'active',
           user.company_name || null,
+          showFastagVal,
           existingRow.id
         ]);
         console.log(`[Supabase] Updated user: ${cleanEmail} (ID: ${upd.rows[0]?.id})`);
@@ -88,17 +104,28 @@ const supabaseService = {
       }
 
       const res = await pool.query(`
-        INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name, show_fastag_tab)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         ON CONFLICT (email) DO UPDATE SET
           name = EXCLUDED.name,
           password = COALESCE(EXCLUDED.password, users.password),
           phone = EXCLUDED.phone,
           role = EXCLUDED.role,
           status = EXCLUDED.status,
-          company_name = COALESCE(EXCLUDED.company_name, users.company_name)
+          company_name = COALESCE(EXCLUDED.company_name, users.company_name),
+          show_fastag_tab = COALESCE(EXCLUDED.show_fastag_tab, users.show_fastag_tab)
         RETURNING id
-      `, [user.name, cleanEmail, user.password, phoneVal, user.role || 'user', user.status || 'active', user.avatar_color || '#E60012', user.company_name || null]);
+      `, [
+        user.name,
+        cleanEmail,
+        user.password,
+        phoneVal,
+        user.role || 'user',
+        user.status || 'active',
+        user.avatar_color || '#E60012',
+        user.company_name || null,
+        showFastagVal !== null ? showFastagVal : 1
+      ]);
 
       try {
         await pool.query("SELECT setval(pg_get_serial_sequence('users', 'id'), COALESCE(max(id), 1)) FROM users;");
@@ -837,31 +864,41 @@ const supabaseService = {
       // 1. Sync Users into SQLite safely (match by email, never wipe local user IDs via INSERT OR REPLACE)
       const supabaseToLocalUserMap = new Map();
       if (usersRes.rows.length > 0) {
+        try {
+          const uCols = localDb.prepare('PRAGMA table_info(users)').all().map(c => c.name);
+          if (!uCols.includes('show_fastag_tab')) {
+            localDb.exec('ALTER TABLE users ADD COLUMN show_fastag_tab INTEGER DEFAULT 1');
+          }
+        } catch (_) {}
+
         const findUserByEmail = localDb.prepare('SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) LIMIT 1');
         const findUserById = localDb.prepare('SELECT id, email FROM users WHERE id = ?');
         const updateUserStmt = localDb.prepare(`
           UPDATE users SET
-            name = ?, email = ?, password = COALESCE(?, password), phone = ?, role = ?, status = ?, avatar_color = ?, company_name = COALESCE(?, company_name)
+            name = ?, email = ?, password = COALESCE(?, password), phone = ?, role = ?, status = ?, avatar_color = ?, company_name = COALESCE(?, company_name), show_fastag_tab = COALESCE(?, show_fastag_tab)
           WHERE id = ?
         `);
         const insertUserWithId = localDb.prepare(`
-          INSERT INTO users (id, name, email, password, phone, role, status, avatar_color, company_name)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO users (id, name, email, password, phone, role, status, avatar_color, company_name, show_fastag_tab)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         const insertUserAuto = localDb.prepare(`
-          INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name, show_fastag_tab)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
         const syncUsersTx = localDb.transaction((users) => {
           for (const u of users) {
             const cleanEmail = String(u.email || '').trim().toLowerCase();
+            const showFastag = (u.show_fastag_tab === undefined || u.show_fastag_tab === null)
+              ? 1
+              : (u.show_fastag_tab === true || Number(u.show_fastag_tab) === 1 ? 1 : 0);
             const existingByEmail = cleanEmail ? findUserByEmail.get(cleanEmail) : null;
             if (existingByEmail) {
               updateUserStmt.run(
                 u.name, cleanEmail, u.password || null, u.phone || null,
                 u.role || 'user', u.status || 'active',
-                u.avatar_color || '#E60012', u.company_name || null,
+                u.avatar_color || '#E60012', u.company_name || null, showFastag,
                 existingByEmail.id
               );
               supabaseToLocalUserMap.set(u.id, existingByEmail.id);
@@ -871,14 +908,14 @@ const supabaseService = {
                 insertUserWithId.run(
                   u.id, u.name, cleanEmail, u.password, u.phone || null,
                   u.role || 'user', u.status || 'active',
-                  u.avatar_color || '#E60012', u.company_name || null
+                  u.avatar_color || '#E60012', u.company_name || null, showFastag
                 );
                 supabaseToLocalUserMap.set(u.id, u.id);
               } else {
                 const info = insertUserAuto.run(
                   u.name, cleanEmail, u.password, u.phone || null,
                   u.role || 'user', u.status || 'active',
-                  u.avatar_color || '#E60012', u.company_name || null
+                  u.avatar_color || '#E60012', u.company_name || null, showFastag
                 );
                 supabaseToLocalUserMap.set(u.id, Number(info.lastInsertRowid));
               }

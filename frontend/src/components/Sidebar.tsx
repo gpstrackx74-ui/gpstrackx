@@ -34,7 +34,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   isMobileOpen = false,
   onCloseMobile
 }) => {
-  const { user, isAdmin, logout } = useAuth();
+  const { user, isAdmin, canViewFastag: canShowFastagTab, logout } = useAuth();
 
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, adminOnly: false },
@@ -47,7 +47,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Map, 
       adminOnly: true 
     },
-    { id: 'fastag', label: 'FASTag Tolls', icon: Receipt, adminOnly: false },
+    ...(canShowFastagTab ? [{ id: 'fastag', label: 'FASTag Tolls', icon: Receipt, adminOnly: false }] : []),
     { id: 'users', label: 'Users', icon: Users, adminOnly: true },
     { id: 'settings', label: 'Settings', icon: Settings, adminOnly: true },
   ];

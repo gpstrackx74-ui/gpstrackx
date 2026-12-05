@@ -18,7 +18,7 @@ const RegisterImeiPage = lazy(() => import('./pages/RegisterImei').then(m => ({ 
 const FastagBilling = lazy(() => import('./pages/FastagBilling').then(m => ({ default: m.FastagBilling })));
 
 const AppContent: React.FC = () => {
-  const { user, loading, isAdmin } = useAuth();
+  const { user, loading, isAdmin, canViewFastag: canShowFastagTab } = useAuth();
   const [currentTab, setCurrentTab] = useState('vehicle-tracking');
   const [selectedVehicleId, setSelectedVehicleId] = useState<number | null>(null);
   const [previousTab, setPreviousTab] = useState<'dashboard' | 'vehicles' | 'history'>('vehicles');
@@ -68,11 +68,14 @@ const AppContent: React.FC = () => {
   }, []);
 
   // If admin is on dashboard tab, redirect directly to vehicle-tracking
+  // If user has FASTag tab turned OFF, redirect away from 'fastag' tab immediately
   useEffect(() => {
     if (isAdmin && currentTab === 'dashboard') {
       setCurrentTab('vehicle-tracking');
+    } else if (!isAdmin && currentTab === 'fastag' && !canShowFastagTab) {
+      setCurrentTab('dashboard');
     }
-  }, [isAdmin, currentTab]);
+  }, [isAdmin, currentTab, canShowFastagTab]);
 
   // Highlight and focus pending search terms across tab transitions
   useEffect(() => {
@@ -247,7 +250,7 @@ const AppContent: React.FC = () => {
 
         {currentTab === 'users' && isAdmin && <UsersManagement />}
 
-        {currentTab === 'fastag' && <FastagBilling />}
+        {currentTab === 'fastag' && canShowFastagTab && <FastagBilling />}
 
         {currentTab === 'settings' && isAdmin && <SettingsPage />}
 

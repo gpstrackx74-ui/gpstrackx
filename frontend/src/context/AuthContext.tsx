@@ -7,6 +7,7 @@ interface AuthContextType {
   user: User | null;
   loading: boolean;
   isAdmin: boolean;
+  canViewFastag: boolean;
   login: (identifier: string, password: string, onBeforeTransition?: (user: User) => Promise<void>) => Promise<void>;
   loginWithOtp: (phone: string, otp: string) => Promise<void>;
   register: (data: { name: string; phone: string; password: string; confirmPassword?: string; company_name?: string; otp?: string; email?: string; role?: string }, onBeforeTransition?: (user: User) => Promise<void>) => Promise<void>;
@@ -113,13 +114,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     fetchCurrentUser();
 
+    let lastFocusCheck = Date.now();
+    const handleFocusRefresh = () => {
+      const now = Date.now();
+      if (now - lastFocusCheck > 4000 && getAuthToken()) {
+        lastFocusCheck = now;
+        fetchCurrentUser();
+      }
+    };
+
     const handleUnauthorized = () => {
       localStorage.removeItem('gpstrackx_user');
       setUser(null);
     };
 
+    window.addEventListener('focus', handleFocusRefresh);
     window.addEventListener('gpstrackx_unauthorized', handleUnauthorized);
-    return () => window.removeEventListener('gpstrackx_unauthorized', handleUnauthorized);
+    return () => {
+      window.removeEventListener('focus', handleFocusRefresh);
+      window.removeEventListener('gpstrackx_unauthorized', handleUnauthorized);
+    };
   }, []);
 
   const completeAuthSession = (authUser: User, eventName: 'user_signed_in' | 'user_registered', method: string) => {
@@ -209,9 +223,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const isAdmin = user?.role === 'admin';
+  const canViewFastag = isAdmin || (
+    user?.show_fastag_tab === undefined ||
+    user?.show_fastag_tab === null ||
+    user?.show_fastag_tab === true ||
+    Number(user?.show_fastag_tab) === 1
+  );
 
   return (
-    <AuthContext.Provider value={{ user, loading, isAdmin, login, loginWithOtp, register, logout, quickSwitchUser, refreshUser: fetchCurrentUser }}>
+    <AuthContext.Provider value={{ user, loading, isAdmin, canViewFastag, login, loginWithOtp, register, logout, quickSwitchUser, refreshUser: fetchCurrentUser }}>
       {children}
     </AuthContext.Provider>
   );

@@ -230,6 +230,11 @@ export const api = {
   createUser: (data: any) => apiRequest('/users', { method: 'POST', body: JSON.stringify(data) }),
   updateUser: (id: number | string, data: any) => apiRequest(`/users/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteUser: (id: number | string) => apiRequest(`/users/${id}`, { method: 'DELETE' }),
+  toggleUserFastagTab: (id: number | string, show_fastag_tab: boolean) =>
+    apiRequest<{ id: number; show_fastag_tab: number }>(`/users/${id}/fastag-tab`, {
+      method: 'PATCH',
+      body: JSON.stringify({ show_fastag_tab })
+    }),
   bulkDeleteUsers: (ids: (number | string)[]) =>
     apiRequest<{ message: string }>('/users/bulk-delete', {
       method: 'POST',

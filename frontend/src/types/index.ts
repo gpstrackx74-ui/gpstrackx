@@ -9,6 +9,7 @@ export interface User {
   status: 'active' | 'inactive';
   avatar_color?: string;
   avatarColor?: string;
+  show_fastag_tab?: boolean | number;
   vehicle_count?: number;
   trip_count?: number;
   assigned_vehicles?: Array<{ id: number; registration_no: string }>;

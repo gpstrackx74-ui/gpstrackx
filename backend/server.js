@@ -145,6 +145,13 @@ function normalizeVehicleReg(reg) {
   return String(reg || '').replace(/[\s-]/g, '').toUpperCase().trim();
 }
 
+function isFastagTabEnabledForUser(u) {
+  if (!u) return true;
+  if (u.role === 'admin') return true;
+  if (u.show_fastag_tab === undefined || u.show_fastag_tab === null) return true;
+  return Number(u.show_fastag_tab) === 1 || u.show_fastag_tab === true;
+}
+
 function parseFastagTimeParts(ts) {
   const s = String(ts || '').trim();
   const ms = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2}:\d{2})/);
@@ -511,7 +518,8 @@ app.post('/api/auth/login-otp', (req, res) => {
       phone: user.phone,
       companyName: user.company_name,
       role: user.role,
-      avatarColor: user.avatar_color
+      avatarColor: user.avatar_color,
+      show_fastag_tab: isFastagTabEnabledForUser(user) ? 1 : 0
     }
   });
 });
@@ -640,7 +648,8 @@ app.post('/api/auth/login', (req, res) => {
       phone: user.phone,
       companyName: user.company_name,
       role: user.role,
-      avatarColor: user.avatar_color
+      avatarColor: user.avatar_color,
+      show_fastag_tab: isFastagTabEnabledForUser(user) ? 1 : 0
     }
   });
 });
@@ -652,9 +661,9 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 app.get('/api/auth/me', authenticateToken, (req, res) => {
-  let user = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, created_at FROM users WHERE id = ?').get(req.user.id);
+  let user = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, COALESCE(show_fastag_tab, 1) as show_fastag_tab, created_at FROM users WHERE id = ?').get(req.user.id);
   if (!user || user.name?.toLowerCase().includes('soni') || user.name?.toLowerCase().includes('sonu') || req.user.id === 209) {
-    user = db.prepare("SELECT id, name, email, phone, role, status, avatar_color, created_at FROM users WHERE role = 'admin' LIMIT 1").get();
+    user = db.prepare("SELECT id, name, email, phone, role, status, avatar_color, company_name, COALESCE(show_fastag_tab, 1) as show_fastag_tab, created_at FROM users WHERE role = 'admin' LIMIT 1").get();
   }
   if (!user) return res.status(404).json({ error: 'User not found' });
   res.json({
@@ -663,9 +672,11 @@ app.get('/api/auth/me', authenticateToken, (req, res) => {
       name: user.name,
       email: user.email,
       phone: user.phone,
+      companyName: user.company_name,
       role: user.role,
       status: user.status,
       avatarColor: user.avatar_color,
+      show_fastag_tab: isFastagTabEnabledForUser(user) ? 1 : 0,
       createdAt: user.created_at
     }
   });
@@ -1023,7 +1034,7 @@ app.get('/api/vehicles/:id/trips', authenticateToken, (req, res) => {
       const healStmt = db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?');
       for (const t of trips) {
         if (t.vehicle_id !== vIdInt) {
-          try { healStmt.run(vIdInt, t.id); } catch (_) {}
+          try { healStmt.run(vIdInt, t.id); } catch (_) { }
         }
       }
     }
@@ -1228,7 +1239,7 @@ app.get('/api/vehicles/:id', authenticateToken, (req, res) => {
   if (activeRoute && activeRoute.vehicle_id !== vehicle.id) {
     try {
       db.prepare('UPDATE routes SET vehicle_id = ? WHERE id = ?').run(vehicle.id, activeRoute.id);
-    } catch (_) {}
+    } catch (_) { }
   }
 
   let stoppages = [];
@@ -1597,7 +1608,8 @@ app.get('/api/users', authenticateToken, requireAdmin, (req, res) => {
 
   const sql = `
     SELECT 
-      u.id, u.name, u.email, u.phone, u.role, u.status, u.avatar_color, u.company_name, u.created_at,
+      u.id, u.name, u.email, u.phone, u.role, u.status, u.avatar_color, u.company_name,
+      COALESCE(u.show_fastag_tab, 1) as show_fastag_tab, u.created_at,
       COUNT(DISTINCT coalesce_v.id) as vehicle_count,
       COUNT(DISTINCT r.id) as trip_count,
       GROUP_CONCAT(DISTINCT coalesce_v.registration_no) as assigned_reg_nos
@@ -1620,7 +1632,7 @@ app.get('/api/users', authenticateToken, requireAdmin, (req, res) => {
 });
 
 app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
-  const { name, email, password, phone, role, status, company_name } = req.body;
+  const { name, email, password, phone, role, status, company_name, show_fastag_tab } = req.body;
 
   if (!name || !name.trim()) {
     return res.status(400).json({ error: 'User name is required' });
@@ -1655,13 +1667,17 @@ app.post('/api/users', authenticateToken, requireAdmin, async (req, res) => {
   const hash = bcrypt.hashSync(password, 10);
   const formattedPhone = cleanPhone ? (phone && phone.trim().startsWith('+') ? phone.trim() : `+91 ${cleanPhone}`) : (phone || '');
 
+  const showFastagTabVal = show_fastag_tab !== undefined
+    ? (show_fastag_tab === true || Number(show_fastag_tab) === 1 ? 1 : 0)
+    : 1;
+
   try {
     const result = db.prepare(`
-      INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(name.trim(), userEmail, hash, formattedPhone, role || 'user', status || 'active', avatarColor, company_name || null);
+      INSERT INTO users (name, email, password, phone, role, status, avatar_color, company_name, show_fastag_tab)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(name.trim(), userEmail, hash, formattedPhone, role || 'user', status || 'active', avatarColor, company_name || null, showFastagTabVal);
 
-    const newUser = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, created_at FROM users WHERE id = ?').get(result.lastInsertRowid);
+    const newUser = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, COALESCE(show_fastag_tab, 1) as show_fastag_tab, created_at FROM users WHERE id = ?').get(result.lastInsertRowid);
     try {
       await supabaseService.syncUser({ ...newUser, password: hash });
     } catch (e) { }
@@ -2297,7 +2313,7 @@ app.post('/api/routes/save-corridor', authenticateToken, requireAdmin, async (re
 
 app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
   const userId = req.params.id;
-  const { name, email, phone, role, status, password, company_name } = req.body;
+  const { name, email, phone, role, status, password, company_name, show_fastag_tab } = req.body;
 
   const oldUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
   if (!oldUser) return res.status(404).json({ error: 'User not found' });
@@ -2325,17 +2341,20 @@ app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
   const nextRole = role || oldUser.role || 'user';
   const nextStatus = status || oldUser.status || 'active';
   const nextCompany = company_name !== undefined ? company_name : oldUser.company_name;
+  const nextShowFastagTab = show_fastag_tab !== undefined
+    ? (show_fastag_tab === true || Number(show_fastag_tab) === 1 ? 1 : 0)
+    : (oldUser.show_fastag_tab ?? 1);
 
   try {
     if (password && password.trim() !== '') {
       const hash = bcrypt.hashSync(password, 10);
       db.prepare(`
-        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, password = ?, company_name = ? WHERE id = ?
-      `).run(nextName, nextEmail, nextPhone, nextRole, nextStatus, hash, nextCompany || null, userId);
+        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, password = ?, company_name = ?, show_fastag_tab = ? WHERE id = ?
+      `).run(nextName, nextEmail, nextPhone, nextRole, nextStatus, hash, nextCompany || null, nextShowFastagTab, userId);
     } else {
       db.prepare(`
-        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, company_name = ? WHERE id = ?
-      `).run(nextName, nextEmail, nextPhone, nextRole, nextStatus, nextCompany || null, userId);
+        UPDATE users SET name = ?, email = ?, phone = ?, role = ?, status = ?, company_name = ?, show_fastag_tab = ? WHERE id = ?
+      `).run(nextName, nextEmail, nextPhone, nextRole, nextStatus, nextCompany || null, nextShowFastagTab, userId);
     }
 
     const fullUpdated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
@@ -2343,10 +2362,32 @@ app.put('/api/users/:id', authenticateToken, requireAdmin, async (req, res) => {
       await supabaseService.syncUser({ ...fullUpdated, previousEmail: oldUser.email });
     }
 
-    const updated = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, created_at FROM users WHERE id = ?').get(userId);
+    const updated = db.prepare('SELECT id, name, email, phone, role, status, avatar_color, company_name, COALESCE(show_fastag_tab, 1) as show_fastag_tab, created_at FROM users WHERE id = ?').get(userId);
     res.json(updated);
   } catch (err) {
     res.status(500).json({ error: 'Failed to update user: ' + err.message });
+  }
+});
+
+// Quick ON/OFF toggle for showing FASTag tab in a user's login (Admin Only)
+app.patch('/api/users/:id/fastag-tab', authenticateToken, requireAdmin, async (req, res) => {
+  const userId = req.params.id;
+  const { show_fastag_tab } = req.body || {};
+  const oldUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  if (!oldUser) return res.status(404).json({ error: 'User not found' });
+
+  const nextVal = show_fastag_tab === true || Number(show_fastag_tab) === 1 ? 1 : 0;
+  try {
+    db.prepare('UPDATE users SET show_fastag_tab = ? WHERE id = ?').run(nextVal, userId);
+    const fullUpdated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    if (fullUpdated) {
+      try {
+        await supabaseService.syncUser({ ...fullUpdated, previousEmail: oldUser.email });
+      } catch (_) {}
+    }
+    res.json({ id: Number(userId), show_fastag_tab: nextVal });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to update FASTag tab visibility: ' + err.message });
   }
 });
 
@@ -3205,7 +3246,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
               WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
                 AND trip_date = ? AND start_trip_time = ?
             `).run(vId, vehicleRegNo, tItem.sD, tItem.sT);
-          } catch (_) {}
+          } catch (_) { }
         }
       }
 
@@ -3380,7 +3421,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
         if (vFtRows.length > 0) {
           vehicleTotalTollFee = deduplicateFastagRows(vFtRows).reduce((s, r) => s + (Number(r.amount) || 0), 0);
         }
-      } catch (_) {}
+      } catch (_) { }
       db.prepare(`
         UPDATE vehicles SET 
           current_lat = ?, 
@@ -4807,6 +4848,10 @@ app.get('/api/search', authenticateToken, (req, res) => {
     `).all(queryPattern, queryPattern, queryPattern, queryPattern, queryPattern);
 
     const isAdmin = req.user?.role === 'admin';
+    const currentDbUser = !isAdmin && req.user?.id
+      ? db.prepare('SELECT role, COALESCE(show_fastag_tab, 1) as show_fastag_tab FROM users WHERE id = ?').get(req.user.id)
+      : null;
+    const canSeeFastag = isAdmin || isFastagTabEnabledForUser(currentDbUser);
 
     // 3. Users (Admin Only)
     const users = isAdmin ? db.prepare(`
@@ -4817,12 +4862,12 @@ app.get('/api/search', authenticateToken, (req, res) => {
     `).all(queryPattern, queryPattern, queryPattern, queryPattern) : [];
 
     // 4. FASTag Toll Invoices & Debits
-    const fastag = db.prepare(`
+    const fastag = canSeeFastag ? db.prepare(`
       SELECT id, transaction_id, netc_reference_no, toll_plaza_name, highway_name, amount, vehicle_registration_no, crossing_time
       FROM fastag_transactions
       WHERE toll_plaza_name LIKE ? OR highway_name LIKE ? OR transaction_id LIKE ? OR netc_reference_no LIKE ? OR vehicle_registration_no LIKE ?
       LIMIT 8
-    `).all(queryPattern, queryPattern, queryPattern, queryPattern, queryPattern);
+    `).all(queryPattern, queryPattern, queryPattern, queryPattern, queryPattern) : [];
 
     // 5. System Pages (Role-bounded to prevent any admin route planner leaks)
     const adminPages = [
@@ -4838,7 +4883,7 @@ app.get('/api/search', authenticateToken, (req, res) => {
       { title: 'Dashboard', tab: 'dashboard', desc: 'Fleet overview and assigned vehicle status' },
       { title: 'Live Tracking', tab: 'vehicle-tracking', desc: 'Real-time vehicle map tracking and telematics' },
       { title: 'Trip History', tab: 'history', desc: 'Date-wise vehicle journey logs and trips' },
-      { title: 'FASTag Tolls', tab: 'fastag', desc: 'Electronic toll collection bills & invoices' }
+      ...(canSeeFastag ? [{ title: 'FASTag Tolls', tab: 'fastag', desc: 'Electronic toll collection bills & invoices' }] : [])
     ];
 
     const systemPages = isAdmin ? adminPages : userPages;
@@ -4980,7 +5025,7 @@ async function repairCorruptNaNFastagRows() {
               [cleanTime, cleanTxnId, cleanNetc, row.transaction_id]
             );
           }
-        } catch (_) {}
+        } catch (_) { }
       }
       console.log(`[FASTag Repair] Repaired ${broken.length} NaN timestamp/txn rows cleanly.`);
     }
@@ -5029,7 +5074,7 @@ async function repairCorruptNaNFastagRows() {
                 [item.crossingTime, txRow.transaction_id]
               );
             }
-          } catch (_) {}
+          } catch (_) { }
         }
         repairedRoutesCount++;
       }

@@ -49,6 +49,7 @@ function initializeDatabase() {
       status TEXT DEFAULT 'active' CHECK(status IN ('active', 'inactive')),
       avatar_color TEXT DEFAULT '#EF4444',
       company_name TEXT,
+      show_fastag_tab INTEGER DEFAULT 1,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
   `);
@@ -114,6 +115,9 @@ function initializeDatabase() {
     const userCols = db.prepare('PRAGMA table_info(users)').all().map(c => c.name);
     if (!userCols.includes('company_name')) {
       db.exec('ALTER TABLE users ADD COLUMN company_name TEXT');
+    }
+    if (!userCols.includes('show_fastag_tab')) {
+      db.exec('ALTER TABLE users ADD COLUMN show_fastag_tab INTEGER DEFAULT 1');
     }
   } catch (e) {}
 

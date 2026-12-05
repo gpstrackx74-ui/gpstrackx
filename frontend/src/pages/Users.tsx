@@ -45,6 +45,7 @@ export const UsersManagement: React.FC = () => {
   const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
   const [isBulkDeleteModalOpen, setIsBulkDeleteModalOpen] = useState(false);
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const [togglingFastagIds, setTogglingFastagIds] = useState<number[]>([]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -208,6 +209,38 @@ export const UsersManagement: React.FC = () => {
       fetchUsers();
     } catch (err: any) {
       alert('Delete failed: ' + err.message);
+    }
+  };
+
+  const handleToggleFastagTab = async (u: User) => {
+    if (u.role === 'admin' || togglingFastagIds.includes(u.id)) return;
+    const isCurrentlyOn =
+      u.show_fastag_tab === undefined ||
+      u.show_fastag_tab === null ||
+      u.show_fastag_tab === true ||
+      Number(u.show_fastag_tab) === 1;
+    const nextEnabled = !isCurrentlyOn;
+
+    setTogglingFastagIds(prev => [...prev, u.id]);
+    setUsers(prev =>
+      prev.map(item => (item.id === u.id ? { ...item, show_fastag_tab: nextEnabled ? 1 : 0 } : item))
+    );
+
+    try {
+      const res = await api.toggleUserFastagTab(u.id, nextEnabled);
+      setUsers(prev =>
+        prev.map(item =>
+          item.id === u.id ? { ...item, show_fastag_tab: res?.show_fastag_tab ?? (nextEnabled ? 1 : 0) } : item
+        )
+      );
+    } catch (err: any) {
+      // Revert optimistic update on failure
+      setUsers(prev =>
+        prev.map(item => (item.id === u.id ? { ...item, show_fastag_tab: isCurrentlyOn ? 1 : 0 } : item))
+      );
+      alert('Failed to update FASTag tab setting: ' + (err.message || 'Unknown error'));
+    } finally {
+      setTogglingFastagIds(prev => prev.filter(id => id !== u.id));
     }
   };
 
@@ -774,6 +807,7 @@ export const UsersManagement: React.FC = () => {
                 <th className="px-5 py-3.5">Role</th>
                 <th className="px-5 py-3.5">Contact</th>
                 <th className="px-5 py-3.5">Assigned Vehicles</th>
+                <th className="px-5 py-3.5 text-center">FASTag Tab</th>
                 <th className="px-5 py-3.5">Status</th>
                 <th className="px-5 py-3.5 text-right">
                   <div className="flex items-center justify-end gap-2">
@@ -798,13 +832,13 @@ export const UsersManagement: React.FC = () => {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-slate-400 font-medium">
+                  <td colSpan={7} className="px-5 py-10 text-center text-slate-400 font-medium">
                     Loading users...
                   </td>
                 </tr>
               ) : users.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-10 text-center text-slate-400 font-medium">
+                  <td colSpan={7} className="px-5 py-10 text-center text-slate-400 font-medium">
                     No users found matching criteria.
                   </td>
                 </tr>
@@ -936,6 +970,49 @@ export const UsersManagement: React.FC = () => {
                         ) : (
                           <span className="text-slate-400 text-[11px] italic">None assigned</span>
                         )}
+                      </td>
+
+                      <td className="px-5 py-3.5 text-center">
+                        {u.role === 'admin' ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
+                            Always ON
+                          </span>
+                        ) : (() => {
+                          const isFastagOn =
+                            u.show_fastag_tab === undefined ||
+                            u.show_fastag_tab === null ||
+                            u.show_fastag_tab === true ||
+                            Number(u.show_fastag_tab) === 1;
+                          const isSavingToggle = togglingFastagIds.includes(u.id);
+                          return (
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={isFastagOn}
+                              disabled={isSavingToggle}
+                              onClick={() => handleToggleFastagTab(u)}
+                              title={isFastagOn ? 'FASTag tab is ON — click to hide in user login' : 'FASTag tab is OFF — click to show in user login'}
+                              className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-[10px] font-extrabold transition cursor-pointer disabled:opacity-60 ${
+                                isFastagOn
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                                  : 'bg-red-50 border-red-200 text-red-700 hover:bg-red-100'
+                              }`}
+                            >
+                              <span
+                                className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                  isFastagOn ? 'bg-emerald-500' : 'bg-slate-300'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                                    isFastagOn ? 'translate-x-3.5' : 'translate-x-0.5'
+                                  }`}
+                                />
+                              </span>
+                              <span>{isSavingToggle ? '...' : (isFastagOn ? 'ON' : 'OFF')}</span>
+                            </button>
+                          );
+                        })()}
                       </td>
 
                       <td className="px-5 py-3.5">

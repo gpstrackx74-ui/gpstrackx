@@ -41,7 +41,7 @@ export const Header: React.FC<HeaderProps> = ({
   currentTab = 'dashboard', 
   onNavigateTab
 }) => {
-  const { user, isAdmin, logout } = useAuth();
+  const { user, isAdmin, canViewFastag: canShowFastagTab, logout } = useAuth();
 
   const [demoUsers, setDemoUsers] = useState<any[]>([]);
   const [showUserDropdown, setShowUserDropdown] = useState(false);
@@ -125,7 +125,7 @@ export const Header: React.FC<HeaderProps> = ({
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'vehicle-tracking', label: 'Live Tracking', icon: Compass },
     { id: 'history', label: 'Trip History', icon: History },
-    { id: 'fastag', label: 'FASTag Toll', icon: Receipt },
+    ...(canShowFastagTab ? [{ id: 'fastag', label: 'FASTag Toll', icon: Receipt }] : []),
   ];
 
   const currentNavItems = isAdmin ? adminNavItems : userNavItems;
@@ -333,7 +333,7 @@ export const Header: React.FC<HeaderProps> = ({
                         handleSelectNav(searchResults.pages[0].tab || (isAdmin ? 'vehicle-tracking' : 'dashboard'));
                       } else if (searchResults.users && searchResults.users.length > 0) {
                         handleSelectNav('users');
-                      } else if ((searchResults as any).fastag && (searchResults as any).fastag.length > 0) {
+                      } else if (canShowFastagTab && (searchResults as any).fastag && (searchResults as any).fastag.length > 0) {
                         handleSelectNav('fastag');
                       }
                     }
@@ -523,7 +523,7 @@ export const Header: React.FC<HeaderProps> = ({
               )}
 
               {/* FASTag Toll Invoices Section */}
-              {searchResults && (searchResults as any).fastag && (searchResults as any).fastag.length > 0 && (
+              {canShowFastagTab && searchResults && (searchResults as any).fastag && (searchResults as any).fastag.length > 0 && (
                 <div className="py-2 space-y-1">
                   <div className="flex items-center gap-1.5 px-2 py-1 text-[10px] font-extrabold uppercase tracking-wider text-slate-400">
                     <Receipt className="w-3 h-3 text-red-500" />
