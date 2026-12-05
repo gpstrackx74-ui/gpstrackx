@@ -186,10 +186,10 @@ function buildFastagSignature(tx, precision = 'minute') {
 
 function deduplicateFastagRows(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
-  // Track dates per vehicle that have authentic (non-fake) FASTag bills
+  // Track dates per vehicle that have authentic bank/Excel imported FASTag statements (route_id IS NULL)
   const realVehicleDates = new Set();
   for (const r of rows) {
-    if (!isFakeRouteFastagTx(r)) {
+    if (r.route_id == null && !String(r.transaction_id || '').startsWith('TXN-FTG-')) {
       const reg = normalizeVehicleReg(r.vehicle_registration_no);
       const { dateOnly } = parseFastagTimeParts(r.crossing_time || r.created_at);
       if (reg && dateOnly) realVehicleDates.add(`${reg}|${dateOnly}`);
@@ -2720,6 +2720,7 @@ function generateFastagBillsForRoute({
   trip_date,
   end_trip_date,
   start_trip_time,
+  end_trip_time,
   estimated_travel_time_min,
   start_lat,
   start_lng,
@@ -2794,12 +2795,16 @@ function generateFastagBillsForRoute({
     const finalAmount = Number(t.charges) > 0 ? Number(t.charges) : tariff.truckRate;
     if (!finalAmount || finalAmount <= 0) return;
 
-    const offsetMins = Math.round(((idx + 1) / (validTollsForBills.length + 1)) * estMins);
+    const baseOffsetMins = Math.round(((idx + 1) / (validTollsForBills.length + 1)) * estMins);
+    const jitterWindow = Math.max(0, Math.min(18, Math.floor(estMins / (validTollsForBills.length * 4 + 2))));
+    const jitterMins = jitterWindow > 0 ? Math.floor((Math.random() - 0.5) * 2 * jitterWindow) : 0;
+    const offsetMins = Math.max(1, Math.min(estMins - 1, baseOffsetMins + jitterMins));
     const crossingTime = fastagService.formatCrossingTimestamp(
       effectiveTripDate,
       start_trip_time || '08:00 AM',
       offsetMins,
-      effectiveEndTripDate
+      effectiveEndTripDate,
+      end_trip_time || null
     );
     const desc = `FasTag Toll Payment at ${plazaName.toUpperCase()}`;
 
@@ -3152,6 +3157,14 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
             `).run(vId, vehicleRegNo, tItem.sD, tItem.sT);
 
             db.prepare(`
+              DELETE FROM fastag_transactions WHERE route_id IN (
+                SELECT id FROM routes 
+                WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
+                  AND trip_date = ? AND start_trip_time = ?
+              )
+            `).run(vId, vehicleRegNo, tItem.sD, tItem.sT);
+
+            db.prepare(`
               DELETE FROM manual_toll_gates WHERE route_id IN (
                 SELECT id FROM routes 
                 WHERE (vehicle_id = ? OR (vehicle_registration_no IS NOT NULL AND LOWER(TRIM(vehicle_registration_no)) = LOWER(TRIM(?))))
@@ -3295,6 +3308,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
             trip_date: tripItem.sD,
             end_trip_date: tripItem.eD,
             start_trip_time: tripItem.sT,
+            end_trip_time: tripItem.eT,
             estimated_travel_time_min: durationMin,
             start_lat,
             start_lng,
@@ -3321,8 +3335,20 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
         });
       });
 
-      // Update vehicle coordinates, status, and times from the latest trip
+      // Update vehicle coordinates, status, toll total, and times from the latest trip
       const latestTrip = vTrips[vTrips.length - 1];
+      let vehicleTotalTollFee = Array.isArray(toll_gates)
+        ? toll_gates.reduce((s, tg) => s + (Number(tg.charges || tg.truck_rate || 0)), 0)
+        : 0;
+      try {
+        const vFtRows = db.prepare(`
+          SELECT * FROM fastag_transactions
+          WHERE vehicle_id = ? OR UPPER(REPLACE(REPLACE(TRIM(COALESCE(vehicle_registration_no, '')), '-', ''), ' ', '')) = ?
+        `).all(vId, normalizeVehicleReg(vehicleRegNo));
+        if (vFtRows.length > 0) {
+          vehicleTotalTollFee = deduplicateFastagRows(vFtRows).reduce((s, r) => s + (Number(r.amount) || 0), 0);
+        }
+      } catch (_) {}
       db.prepare(`
         UPDATE vehicles SET 
           current_lat = ?, 
@@ -3331,6 +3357,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
           current_speed = 0,
           start_trip_time = ?,
           end_trip_time = ?,
+          total_toll_fee = ?,
           stoppages_count = ?,
           updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
@@ -3339,6 +3366,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
         start_lng,
         latestTrip.sT,
         latestTrip.eT,
+        vehicleTotalTollFee,
         latestTrip.stoppages_count,
         vId
       );
@@ -3673,6 +3701,7 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         trip_date: normalizedTripDate,
         end_trip_date: normalizedEndTripDate,
         start_trip_time,
+        end_trip_time,
         estimated_travel_time_min,
         start_lat,
         start_lng,

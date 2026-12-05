@@ -274,10 +274,31 @@ function parseDateToLocal(tripDate) {
   return isNaN(parsed.getTime()) ? new Date() : parsed;
 }
 
+function parseClockTime(tripTime, defaultHours = 8, defaultMins = 0) {
+  let hours = defaultHours;
+  let mins = defaultMins;
+  if (tripTime) {
+    const cleanTime = String(tripTime).trim().toUpperCase();
+    const isPM = cleanTime.includes('PM');
+    const isAM = cleanTime.includes('AM');
+    const numbersOnly = cleanTime.replace(/[^0-9:]/g, '');
+    const timeParts = numbersOnly.split(':');
+    let parsedHours = parseInt(timeParts[0], 10);
+    if (isNaN(parsedHours)) parsedHours = defaultHours;
+    mins = parseInt(timeParts[1], 10);
+    if (isNaN(mins)) mins = defaultMins;
+    if (isPM && parsedHours < 12) parsedHours += 12;
+    if (isAM && parsedHours === 12) parsedHours = 0;
+    hours = Math.min(23, Math.max(0, parsedHours));
+    mins = Math.min(59, Math.max(0, mins));
+  }
+  return { hours, mins };
+}
+
 /**
- * Formats crossing timestamp nicely on the exact route date
+ * Formats crossing timestamp strictly within the route's loading-to-unloading date/time window
  */
-function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripDate = null) {
+function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripDate = null, endTripTime = null) {
   let baseDate = parseDateToLocal(tripDate);
   if (isNaN(baseDate.getTime())) {
     baseDate = new Date();
@@ -286,26 +307,41 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripD
   const origMonth = baseDate.getMonth();
   const origDay = baseDate.getDate();
 
-  let hours = 8;
-  let mins = 0;
-  if (tripTime) {
-    const cleanTime = String(tripTime).trim().toUpperCase();
-    const isPM = cleanTime.includes('PM');
-    const isAM = cleanTime.includes('AM');
-    const numbersOnly = cleanTime.replace(/[^0-9:]/g, '');
-    const timeParts = numbersOnly.split(':');
-    let parsedHours = parseInt(timeParts[0], 10);
-    if (isNaN(parsedHours)) parsedHours = 8;
-    mins = parseInt(timeParts[1], 10) || 0;
-    if (isPM && parsedHours < 12) parsedHours += 12;
-    if (isAM && parsedHours === 12) parsedHours = 0;
-    hours = parsedHours;
+  const startClock = parseClockTime(tripTime, 8, 0);
+  const startDt = new Date(origYear, origMonth, origDay, startClock.hours, startClock.mins, 0);
+
+  // Determine upper bound datetime from endTripDate + endTripTime (if provided)
+  let endDt = null;
+  if (endTripDate) {
+    const endBase = parseDateToLocal(endTripDate);
+    if (!isNaN(endBase.getTime())) {
+      const endClock = parseClockTime(endTripTime, 23, 59);
+      endDt = new Date(endBase.getFullYear(), endBase.getMonth(), endBase.getDate(), endClock.hours, endClock.mins, 59);
+      if (endDt.getTime() <= startDt.getTime()) {
+        endDt = new Date(origYear, origMonth, origDay, 23, 59, 59);
+      }
+    }
   }
 
-  const targetDate = new Date(origYear, origMonth, origDay, hours, mins + offsetMinutes, Math.floor(Math.random() * 60));
+  let targetDate = new Date(
+    origYear,
+    origMonth,
+    origDay,
+    startClock.hours,
+    startClock.mins + offsetMinutes,
+    Math.floor(Math.random() * 60)
+  );
 
-  // If this is a single-day route (no later endTripDate), keep crossing strictly on the route's saved date
-  if (!endTripDate || parseDateToLocal(endTripDate).getTime() <= new Date(origYear, origMonth, origDay).getTime()) {
+  if (endDt) {
+    const minMs = startDt.getTime() + 60000;
+    const maxMs = Math.max(minMs, endDt.getTime() - 60000);
+    if (targetDate.getTime() < minMs) {
+      targetDate = new Date(minMs + Math.floor(Math.random() * 45000));
+    } else if (targetDate.getTime() > maxMs) {
+      targetDate = new Date(maxMs - Math.floor(Math.random() * 45000));
+    }
+  } else {
+    // Single-day route: keep crossing strictly on the route's saved date
     if (
       targetDate.getFullYear() !== origYear ||
       targetDate.getMonth() !== origMonth ||

@@ -718,7 +718,18 @@ const supabaseService = {
             wallet_balance_after = EXCLUDED.wallet_balance_after
         `;
 
-        await pool.query(sql, queryParams);
+        try {
+          await pool.query(sql, queryParams);
+        } catch (batchErr) {
+          if (/foreign key|routes/i.test(batchErr.message || '')) {
+            for (let cIdx = 0; cIdx < chunk.length; cIdx++) {
+              queryParams[cIdx * 22 + 6] = null;
+            }
+            await pool.query(sql, queryParams);
+          } else {
+            throw batchErr;
+          }
+        }
       }
       console.log(`[Supabase] Batch synced ${txList.length} FASTag transactions via multi-row query.`);
     } catch (err) {
