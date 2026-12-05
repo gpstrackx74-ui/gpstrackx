@@ -42,7 +42,8 @@ import {
   Loader2,
   X,
   ArrowLeftRight,
-  AlertTriangle
+  AlertTriangle,
+  ChevronDown
 } from 'lucide-react';
 
 interface ParkingPoint {
@@ -81,6 +82,9 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     }
   });
   const [selectedCorridorId, setSelectedCorridorId] = useState<string>('');
+  const [isSavedCorridorsOpen, setIsSavedCorridorsOpen] = useState<boolean>(false);
+  const [deletingCorridorName, setDeletingCorridorName] = useState<string | null>(null);
+  const savedCorridorsDropdownRef = useRef<HTMLDivElement>(null);
   const [corridorNameInput, setCorridorNameInput] = useState<string>('');
   const [showSavedCorridorSearch, setShowSavedCorridorSearch] = useState<boolean>(false);
   const [savedCorridorSearchTerm, setSavedCorridorSearchTerm] = useState<string>('');
@@ -276,6 +280,22 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
       document.removeEventListener('touchstart', handleOutsideClick);
     };
   }, [showMapSearch]);
+
+  useEffect(() => {
+    const handleOutsideSavedMenu = (e: MouseEvent | TouchEvent) => {
+      if (savedCorridorsDropdownRef.current && !savedCorridorsDropdownRef.current.contains(e.target as Node)) {
+        setIsSavedCorridorsOpen(false);
+      }
+    };
+    if (isSavedCorridorsOpen) {
+      document.addEventListener('mousedown', handleOutsideSavedMenu);
+      document.addEventListener('touchstart', handleOutsideSavedMenu);
+    }
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideSavedMenu);
+      document.removeEventListener('touchstart', handleOutsideSavedMenu);
+    };
+  }, [isSavedCorridorsOpen]);
 
   const fetchBackendLocations = async (queryText: string) => {
     try {
@@ -1484,6 +1504,39 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
       alert('Failed to save modified route: ' + err.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleDeleteSavedCorridor = async (e: React.MouseEvent, corridor: any) => {
+    e.stopPropagation();
+    const targetName = (corridor?.displayName || corridor?.route_name || '').trim();
+    if (!targetName) return;
+    if (!window.confirm(`Delete saved route "${targetName}" from the list?`)) return;
+
+    try {
+      setDeletingCorridorName(targetName);
+      await api.deleteSavedCorridor(targetName, corridor.id);
+      const normTarget = targetName.toLowerCase();
+      setSavedCorridors(prev => {
+        const next = prev.filter(item => {
+          const itemClean = String(item?.route_name || `${item?.start_location_name || ''} to ${item?.end_location_name || ''}`)
+            .replace(/^[A-Z0-9]{8,12}:\s*/i, '')
+            .replace(/\r?\n/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+          return itemClean !== normTarget;
+        });
+        try { localStorage.setItem('gpstrackx_saved_corridors', JSON.stringify(next)); } catch (_) {}
+        return next;
+      });
+      if (selectedCorridorId && selectedCorridorId.trim().toLowerCase() === normTarget) {
+        setSelectedCorridorId('');
+      }
+    } catch (err: any) {
+      alert('Failed to delete saved route: ' + (err?.message || err));
+    } finally {
+      setDeletingCorridorName(null);
     }
   };
 
@@ -3131,24 +3184,94 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
                   </div>
                 )}
 
-                <div className="flex items-center gap-2 bg-slate-50 p-2 rounded-xl border border-slate-200">
-                  <Route className="w-4 h-4 text-[#E60012] shrink-0" />
-                  <select
-                    value={selectedCorridorId}
-                    onChange={(e) => handleSelectExistingCorridor(e.target.value)}
-                    className="w-full bg-transparent text-xs font-bold text-slate-800 focus:outline-none cursor-pointer truncate"
+                <div ref={savedCorridorsDropdownRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setIsSavedCorridorsOpen(prev => !prev)}
+                    className="w-full flex items-center justify-between gap-2 bg-slate-50 hover:bg-slate-100/80 p-2 rounded-xl border border-slate-200 text-left transition cursor-pointer"
                   >
-                    <option value="">
-                      {savedCorridorSearchTerm
-                        ? `-- Showing ${filteredSavedCorridors.length} of ${uniqueSavedCorridors.length} Routes --`
-                        : `-- Select from ${uniqueSavedCorridors.length} Saved Routes / Corridors --`}
-                    </option>
-                    {filteredSavedCorridors.map((c, idx) => (
-                      <option key={idx} value={c.route_name || c.displayName}>
-                        {c.displayName || c.route_name} ({c.total_distance_km || 0} KM{c.trip_date ? ` • ${c.trip_date}` : ''})
-                      </option>
-                    ))}
-                  </select>
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <Route className="w-4 h-4 text-[#E60012] shrink-0" />
+                      <span className="text-xs font-bold text-slate-800 truncate">
+                        {selectedCorridorId
+                          ? (() => {
+                              const sel = uniqueSavedCorridors.find(c => (c.route_name || c.displayName) === selectedCorridorId);
+                              return sel
+                                ? `${sel.displayName || sel.route_name} (${sel.total_distance_km || 0} KM${sel.trip_date ? ` • ${sel.trip_date}` : ''})`
+                                : selectedCorridorId;
+                            })()
+                          : savedCorridorSearchTerm
+                            ? `-- Showing ${filteredSavedCorridors.length} of ${uniqueSavedCorridors.length} Routes --`
+                            : `-- Select from ${uniqueSavedCorridors.length} Saved Routes / Corridors --`}
+                      </span>
+                    </div>
+                    <ChevronDown className={`w-4 h-4 text-slate-500 shrink-0 transition-transform ${isSavedCorridorsOpen ? 'rotate-180' : ''}`} />
+                  </button>
+
+                  {isSavedCorridorsOpen && (
+                    <div className="absolute left-0 right-0 mt-1.5 z-50 bg-white rounded-xl border border-slate-200 shadow-xl max-h-72 overflow-y-auto py-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSelectExistingCorridor('');
+                          setIsSavedCorridorsOpen(false);
+                        }}
+                        className={`w-full px-3 py-2 text-left text-xs font-bold transition cursor-pointer ${
+                          !selectedCorridorId ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        {savedCorridorSearchTerm
+                          ? `-- Showing ${filteredSavedCorridors.length} of ${uniqueSavedCorridors.length} Routes --`
+                          : `-- Select from ${uniqueSavedCorridors.length} Saved Routes / Corridors --`}
+                      </button>
+
+                      {filteredSavedCorridors.length === 0 ? (
+                        <div className="px-3 py-3 text-xs text-slate-400 text-center font-medium">
+                          No saved routes found
+                        </div>
+                      ) : (
+                        filteredSavedCorridors.map((c, idx) => {
+                          const val = c.route_name || c.displayName;
+                          const label = `${c.displayName || c.route_name} (${c.total_distance_km || 0} KM${c.trip_date ? ` • ${c.trip_date}` : ''})`;
+                          const isSelected = selectedCorridorId === val;
+                          const isDeleting = deletingCorridorName === (c.displayName || c.route_name);
+                          return (
+                            <div
+                              key={c.id ? `${c.id}_${val}` : `${idx}_${val}`}
+                              className={`flex items-center justify-between gap-2 px-3 py-1.5 text-xs transition ${
+                                isSelected ? 'bg-red-50 text-red-700 font-bold' : 'text-slate-800 hover:bg-slate-50 font-medium'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleSelectExistingCorridor(val);
+                                  setIsSavedCorridorsOpen(false);
+                                }}
+                                className="flex-1 min-w-0 text-left truncate py-0.5 cursor-pointer"
+                                title={label}
+                              >
+                                {label}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => handleDeleteSavedCorridor(e, c)}
+                                disabled={isDeleting}
+                                className="shrink-0 p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-100/80 transition cursor-pointer disabled:opacity-40"
+                                title={`Delete "${c.displayName || c.route_name}"`}
+                              >
+                                {isDeleting ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-red-600" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Reverse Route (Create Coming / Return Trip) Button */}

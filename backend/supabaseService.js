@@ -502,6 +502,56 @@ const supabaseService = {
     }
   },
 
+  async ensureHiddenCorridorsTable() {
+    if (!pool) return;
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS hidden_saved_corridors (
+          route_name_key TEXT PRIMARY KEY,
+          deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+    } catch (_) {}
+  },
+
+  async deleteCorridor(routeName) {
+    if (!pool || !routeName) return;
+    const cleanKey = String(routeName).replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!cleanKey) return;
+    try {
+      await this.ensureCorridorsTable();
+      await this.ensureHiddenCorridorsTable();
+      await pool.query('DELETE FROM saved_corridors WHERE LOWER(TRIM(route_name)) = $1', [cleanKey]);
+      await pool.query(
+        'INSERT INTO hidden_saved_corridors (route_name_key) VALUES ($1) ON CONFLICT (route_name_key) DO NOTHING',
+        [cleanKey]
+      );
+    } catch (err) {
+      console.error('[Supabase deleteCorridor Error]:', err.message);
+    }
+  },
+
+  async unhideCorridor(routeName) {
+    if (!pool || !routeName) return;
+    const cleanKey = String(routeName).replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!cleanKey) return;
+    try {
+      await this.ensureHiddenCorridorsTable();
+      await pool.query('DELETE FROM hidden_saved_corridors WHERE route_name_key = $1', [cleanKey]);
+    } catch (_) {}
+  },
+
+  async getHiddenCorridorKeys() {
+    if (!pool) return [];
+    try {
+      await this.ensureHiddenCorridorsTable();
+      const res = await pool.query('SELECT route_name_key FROM hidden_saved_corridors');
+      return (res?.rows || []).map(r => r.route_name_key).filter(Boolean);
+    } catch (_) {
+      return [];
+    }
+  },
+
   // Sync FASTag Toll transaction to Supabase
   async syncFastagTransaction(tx) {
     if (!pool) return;

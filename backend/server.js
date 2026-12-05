@@ -2283,7 +2283,9 @@ app.post('/api/routes/save-corridor', authenticateToken, requireAdmin, async (re
     }
 
     const saved = db.prepare('SELECT * FROM saved_corridors WHERE id = ?').get(corridorId);
+    unhideSavedCorridorName(cleanRouteName);
     try {
+      await supabaseService.unhideCorridor(cleanRouteName);
       await supabaseService.syncCorridor(saved);
     } catch (_) { }
 
@@ -3395,6 +3397,8 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
         savedCorridorRow = db.prepare('SELECT * FROM saved_corridors WHERE id = ?').get(cInfo.lastInsertRowid);
       }
       if (savedCorridorRow) {
+        unhideSavedCorridorName(cleanCorridorName);
+        supabaseService.unhideCorridor(cleanCorridorName);
         supabaseService.syncCorridor(savedCorridorRow);
       }
     } catch (_) { }
@@ -3618,6 +3622,8 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         savedCorridorRow = db.prepare('SELECT * FROM saved_corridors WHERE id = ?').get(cInfo.lastInsertRowid);
       }
       if (savedCorridorRow) {
+        unhideSavedCorridorName(cleanCorridorName);
+        supabaseService.unhideCorridor(cleanCorridorName);
         supabaseService.syncCorridor(savedCorridorRow);
       }
     } catch (_) { }
@@ -3915,9 +3921,92 @@ app.delete('/api/routes/:id', authenticateToken, requireAdmin, async (req, res) 
   }
 });
 
+function getHiddenSavedCorridorSet() {
+  try {
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'hidden_saved_corridor_names'").get();
+    if (row?.value) {
+      const arr = JSON.parse(row.value);
+      if (Array.isArray(arr)) {
+        return new Set(arr.map(x => String(x || '').trim().toLowerCase()).filter(Boolean));
+      }
+    }
+  } catch (_) { }
+  return new Set();
+}
+
+function saveHiddenSavedCorridorSet(hiddenSet) {
+  try {
+    const arr = Array.from(hiddenSet);
+    db.prepare(`
+      INSERT INTO settings (key, value) VALUES ('hidden_saved_corridor_names', ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(JSON.stringify(arr));
+  } catch (_) { }
+}
+
+function hideSavedCorridorName(name) {
+  const cleanKey = String(name || '').replace(/^[A-Z0-9]{8,12}:\s*/i, '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!cleanKey) return;
+  const set = getHiddenSavedCorridorSet();
+  set.add(cleanKey);
+  saveHiddenSavedCorridorSet(set);
+}
+
+function unhideSavedCorridorName(name) {
+  const cleanKey = String(name || '').replace(/^[A-Z0-9]{8,12}:\s*/i, '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!cleanKey) return;
+  const set = getHiddenSavedCorridorSet();
+  if (set.delete(cleanKey)) {
+    saveHiddenSavedCorridorSet(set);
+  }
+}
+
+// Delete Saved Route / Corridor from Dropdown List (Admin Only)
+app.delete('/api/routes/saved-corridors', authenticateToken, requireAdmin, async (req, res) => {
+  const rawName = (req.query.route_name || req.body?.route_name || '').toString();
+  const rawId = req.query.id || req.body?.id;
+
+  let targetName = rawName.replace(/^[A-Z0-9]{8,12}:\s*/i, '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!targetName && rawId) {
+    const cRow = db.prepare('SELECT route_name FROM saved_corridors WHERE id = ?').get(Number(rawId));
+    if (cRow?.route_name) targetName = cRow.route_name.trim();
+  }
+
+  if (!targetName && !rawId) {
+    return res.status(400).json({ error: 'Route name or id is required to delete saved route.' });
+  }
+
+  try {
+    if (rawId) {
+      db.prepare('DELETE FROM saved_corridors WHERE id = ?').run(Number(rawId));
+    }
+    if (targetName) {
+      db.prepare('DELETE FROM saved_corridors WHERE LOWER(TRIM(route_name)) = LOWER(TRIM(?))').run(targetName);
+      hideSavedCorridorName(targetName);
+      try {
+        await supabaseService.deleteCorridor(targetName);
+      } catch (_) { }
+    }
+
+    res.json({ success: true, message: 'Saved route deleted successfully.', route_name: targetName });
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to delete saved route: ' + err.message });
+  }
+});
+
 // Get Previously Saved / Existing Corridors Across ALL Users and Vehicles (100% Immortal & Deduplicated - 1 Entry Per Route)
 app.get('/api/routes/saved-corridors', authenticateToken, async (req, res) => {
   try {
+    const hiddenNames = getHiddenSavedCorridorSet();
+    if (supabaseService.isConnected && typeof supabaseService.getHiddenCorridorKeys === 'function') {
+      try {
+        const cloudHidden = await supabaseService.getHiddenCorridorKeys();
+        if (cloudHidden.length > 0) {
+          cloudHidden.forEach(k => hiddenNames.add(k));
+          saveHiddenSavedCorridorSet(hiddenNames);
+        }
+      } catch (_) { }
+    }
     let dedicatedCorridors = [];
     try {
       dedicatedCorridors = db.prepare(`
@@ -4052,7 +4141,7 @@ app.get('/api/routes/saved-corridors', authenticateToken, async (req, res) => {
       const cleanName = getCleanName(c.route_name, c.start_location_name, c.end_location_name);
       const nameKey = cleanName.toLowerCase();
 
-      if (nameKey && !seenNames.has(nameKey)) {
+      if (nameKey && !hiddenNames.has(nameKey) && !seenNames.has(nameKey)) {
         seenNames.add(nameKey);
 
         let wp = [];
@@ -4074,7 +4163,7 @@ app.get('/api/routes/saved-corridors', authenticateToken, async (req, res) => {
       const cleanName = getCleanName(r.route_name, r.start_location_name, r.end_location_name);
       const nameKey = cleanName.toLowerCase();
 
-      if (nameKey && !seenNames.has(nameKey)) {
+      if (nameKey && !hiddenNames.has(nameKey) && !seenNames.has(nameKey)) {
         seenNames.add(nameKey);
 
         let wp = [];

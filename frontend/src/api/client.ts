@@ -298,6 +298,12 @@ export const api = {
     apiRequest<any>(`/routes/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteRoute: (id: number | string) => apiRequest(`/routes/${id}`, { method: 'DELETE' }),
   getSavedCorridors: () => apiRequest<any[]>('/routes/saved-corridors'),
+  deleteSavedCorridor: (routeName: string, id?: number | string) => {
+    const query = new URLSearchParams();
+    if (routeName) query.set('route_name', routeName);
+    if (id !== undefined && id !== null && id !== '') query.set('id', String(id));
+    return apiRequest(`/routes/saved-corridors?${query.toString()}`, { method: 'DELETE' });
+  },
   getAllTrips: () => apiRequest<any[]>('/trips/all'),
 
   // Settings
