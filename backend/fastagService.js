@@ -249,17 +249,42 @@ function generateTagId(regNo = 'VEH') {
   return `607418-TAG-${hash}`;
 }
 
-/**
- * Formats crossing timestamp nicely
- */
-function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0) {
-  let baseDate = new Date();
-  if (tripDate) {
-    const parts = String(tripDate).split('-');
-    if (parts.length === 3) {
-      baseDate = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
+function parseDateToLocal(tripDate) {
+  if (!tripDate) return new Date();
+  const s = String(tripDate).trim().split('T')[0].split(' ')[0];
+  const sep = s.includes('-') ? '-' : (s.includes('/') ? '/' : (s.includes('.') ? '.' : null));
+  if (sep) {
+    const parts = s.split(sep).map(p => parseInt(p, 10));
+    if (parts.length === 3 && parts.every(n => !isNaN(n))) {
+      if (String(s.split(sep)[0]).length === 4) {
+        return new Date(parts[0], parts[1] - 1, parts[2]);
+      }
+      const yr = parts[2] < 100 ? 2000 + parts[2] : parts[2];
+      // Support DD/MM/YYYY or DD-MM-YYYY (with MM/DD guard only if second > 12)
+      let day = parts[0];
+      let month = parts[1];
+      if (month > 12 && day <= 12) {
+        day = parts[1];
+        month = parts[0];
+      }
+      return new Date(yr, month - 1, day);
     }
   }
+  const parsed = new Date(tripDate);
+  return isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
+/**
+ * Formats crossing timestamp nicely on the exact route date
+ */
+function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0, endTripDate = null) {
+  let baseDate = parseDateToLocal(tripDate);
+  if (isNaN(baseDate.getTime())) {
+    baseDate = new Date();
+  }
+  const origYear = baseDate.getFullYear();
+  const origMonth = baseDate.getMonth();
+  const origDay = baseDate.getDate();
 
   let hours = 8;
   let mins = 0;
@@ -269,19 +294,30 @@ function formatCrossingTimestamp(tripDate, tripTime, offsetMinutes = 0) {
     const isAM = cleanTime.includes('AM');
     const numbersOnly = cleanTime.replace(/[^0-9:]/g, '');
     const timeParts = numbersOnly.split(':');
-    let parsedHours = parseInt(timeParts[0], 10) || 8;
+    let parsedHours = parseInt(timeParts[0], 10);
+    if (isNaN(parsedHours)) parsedHours = 8;
     mins = parseInt(timeParts[1], 10) || 0;
     if (isPM && parsedHours < 12) parsedHours += 12;
     if (isAM && parsedHours === 12) parsedHours = 0;
     hours = parsedHours;
   }
 
-  baseDate.setHours(hours, mins + offsetMinutes, Math.floor(Math.random() * 60));
-  if (isNaN(baseDate.getTime())) {
-    baseDate = new Date();
+  const targetDate = new Date(origYear, origMonth, origDay, hours, mins + offsetMinutes, Math.floor(Math.random() * 60));
+
+  // If this is a single-day route (no later endTripDate), keep crossing strictly on the route's saved date
+  if (!endTripDate || parseDateToLocal(endTripDate).getTime() <= new Date(origYear, origMonth, origDay).getTime()) {
+    if (
+      targetDate.getFullYear() !== origYear ||
+      targetDate.getMonth() !== origMonth ||
+      targetDate.getDate() !== origDay
+    ) {
+      targetDate.setFullYear(origYear, origMonth, origDay);
+      targetDate.setHours(23, Math.min(59, Math.max(0, 40 + (offsetMinutes % 19))), Math.floor(Math.random() * 60));
+    }
   }
+
   const pad2 = (n) => String(n).padStart(2, '0');
-  return `${baseDate.getFullYear()}-${pad2(baseDate.getMonth() + 1)}-${pad2(baseDate.getDate())} ${pad2(baseDate.getHours())}:${pad2(baseDate.getMinutes())}:${pad2(baseDate.getSeconds())}`;
+  return `${targetDate.getFullYear()}-${pad2(targetDate.getMonth() + 1)}-${pad2(targetDate.getDate())} ${pad2(targetDate.getHours())}:${pad2(targetDate.getMinutes())}:${pad2(targetDate.getSeconds())}`;
 }
 
 module.exports = {

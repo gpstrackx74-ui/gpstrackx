@@ -2677,12 +2677,46 @@ app.post('/api/routes/calculate', authenticateToken, requireAdmin, async (req, r
   }
 });
 
+function normalizeRouteDateToYMD(val) {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const localToday = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+  if (!val) return localToday();
+  const s = String(val).trim().split('T')[0].split(' ')[0];
+  const sep = s.includes('-') ? '-' : (s.includes('/') ? '/' : (s.includes('.') ? '.' : null));
+  if (sep) {
+    const rawParts = s.split(sep).map(p => p.trim());
+    const nums = rawParts.map(p => parseInt(p, 10));
+    if (nums.length === 3 && nums.every(n => !isNaN(n))) {
+      if (rawParts[0].length === 4) {
+        return `${nums[0]}-${pad2(nums[1])}-${pad2(nums[2])}`;
+      }
+      const yr = nums[2] < 100 ? 2000 + nums[2] : nums[2];
+      let day = nums[0];
+      let month = nums[1];
+      if (month > 12 && day <= 12) {
+        day = nums[1];
+        month = nums[0];
+      }
+      return `${yr}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+  const d = new Date(val);
+  if (!isNaN(d.getTime())) {
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  }
+  return localToday();
+}
+
 // Generate FASTag toll transactions & bills for manual/planned route tolls (idempotent, never pollutes imported Excel statements)
 function generateFastagBillsForRoute({
   routeId,
   vehicle,
   toll_gates,
   trip_date,
+  end_trip_date,
   start_trip_time,
   estimated_travel_time_min,
   start_lat,
@@ -2699,7 +2733,8 @@ function generateFastagBillsForRoute({
     }
   } catch (e) { }
 
-  const effectiveTripDate = trip_date || new Date().toISOString().split('T')[0];
+  const effectiveTripDate = normalizeRouteDateToYMD(trip_date);
+  const effectiveEndTripDate = end_trip_date ? normalizeRouteDateToYMD(end_trip_date) : effectiveTripDate;
   const cleanReg = normalizeVehicleReg(vehicle.registration_no);
   const existingVehTxs = db.prepare(`
     SELECT transaction_id, vehicle_registration_no, toll_plaza_name, description, amount, crossing_time, route_id, lane_direction, wallet_balance_after
@@ -2761,7 +2796,8 @@ function generateFastagBillsForRoute({
     const crossingTime = fastagService.formatCrossingTimestamp(
       effectiveTripDate,
       start_trip_time || '08:00 AM',
-      offsetMins
+      offsetMins,
+      effectiveEndTripDate
     );
     const desc = `FasTag Toll Payment at ${plazaName.toUpperCase()}`;
 
@@ -3255,6 +3291,7 @@ app.post('/api/routes/batch-import-trips', authenticateToken, requireAdmin, asyn
             vehicle: currentVehicle,
             toll_gates,
             trip_date: tripItem.sD,
+            end_trip_date: tripItem.eD,
             start_trip_time: tripItem.sT,
             estimated_travel_time_min: durationMin,
             start_lat,
@@ -3467,6 +3504,9 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
   const altRoutesJson = JSON.stringify(alternative_routes || []);
   const polylineStr = typeof overview_polyline === 'string' ? overview_polyline : JSON.stringify(overview_polyline || []);
 
+  const normalizedTripDate = normalizeRouteDateToYMD(trip_date);
+  const normalizedEndTripDate = end_trip_date ? normalizeRouteDateToYMD(end_trip_date) : normalizedTripDate;
+
   const effectiveTollFee = Number(total_toll_fee) > 0
     ? Number(total_toll_fee)
     : (Array.isArray(toll_gates) ? toll_gates.reduce((sum, t) => sum + (Number(t.charges) || 0), 0) : 0);
@@ -3515,8 +3555,8 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
       waypointsJson,
       tollGatesJson,
       altRoutesJson,
-      trip_date || new Date().toISOString().split('T')[0],
-      end_trip_date || trip_date || new Date().toISOString().split('T')[0],
+      normalizedTripDate,
+      normalizedEndTripDate,
       start_trip_time || '08:00 AM',
       end_trip_time || '06:00 PM',
       effectiveTollFee,
@@ -3624,7 +3664,8 @@ app.post('/api/routes', authenticateToken, requireAdmin, async (req, res) => {
         routeId,
         vehicle,
         toll_gates,
-        trip_date,
+        trip_date: normalizedTripDate,
+        end_trip_date: normalizedEndTripDate,
         start_trip_time,
         estimated_travel_time_min,
         start_lat,

@@ -187,15 +187,14 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
   const [travelHours, setTravelHours] = useState<number>(2);
   const [travelMinutes, setTravelMinutes] = useState<number>(15);
 
+  const formatLocalYMD = (d: Date) => {
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+
   // Scheduled Trip Date & Timings
-  const [tripDate, setTripDate] = useState<string>(() => {
-    const today = new Date();
-    return today.toISOString().split('T')[0];
-  });
-  const [endTripDate, setEndTripDate] = useState<string>(() => {
-    const today = new Date();
-    return today.toISOString().split('T')[0];
-  });
+  const [tripDate, setTripDate] = useState<string>(() => formatLocalYMD(new Date()));
+  const [endTripDate, setEndTripDate] = useState<string>(() => formatLocalYMD(new Date()));
   const [startTripTime, setStartTripTime] = useState<string>('08:00');
   const [endTripTime, setEndTripTime] = useState<string>('18:00');
 
@@ -1301,24 +1300,22 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
           // Set 100% accurate distance as custom distance so effectiveDistanceKm and inputs reflect it immediately
           setCustomDistanceKm(finalDistKm);
 
-          // Parse start and end dates from summary if available
-          if (summaryMeta.startDate) {
-            try {
-              const d = new Date(summaryMeta.startDate);
-              if (!isNaN(d.getTime())) {
-                const iso = d.toISOString().split('T')[0];
-                setTripDate(iso);
-              }
-            } catch (e) { }
-          }
-          if (summaryMeta.endDate) {
-            try {
-              const d = new Date(summaryMeta.endDate);
-              if (!isNaN(d.getTime())) {
-                const iso = d.toISOString().split('T')[0];
-                setEndTripDate(iso);
-              }
-            } catch (e) { }
+          // Parse start and end dates from summary if available (supports DD/MM/YYYY, YYYY-MM-DD, and text dates)
+          const parseSummaryDateToYMD = (raw?: string): string | null => {
+            if (!raw) return null;
+            const byParser = parseExcelDateToYMD(raw);
+            if (byParser) return byParser;
+            const d = new Date(raw);
+            if (!isNaN(d.getTime())) return formatLocalYMD(d);
+            return null;
+          };
+          const parsedMetaStart = parseSummaryDateToYMD(summaryMeta.startDate);
+          const parsedMetaEnd = parseSummaryDateToYMD(summaryMeta.endDate);
+          if (parsedMetaStart) {
+            setTripDate(parsedMetaStart);
+            setEndTripDate(parsedMetaEnd || parsedMetaStart);
+          } else if (parsedMetaEnd) {
+            setEndTripDate(parsedMetaEnd);
           }
 
           // Auto-match vehicle if registration plate was parsed in Summary sheet!
@@ -1512,6 +1509,14 @@ export const RoutePlanning: React.FC<RoutePlanningProps> = ({ initialVehicleId, 
     setStartPoint(newStart);
     setEndPoint(newEnd);
     setCorridorNameInput(found.route_name || '');
+    if (found.trip_date) {
+      const savedStartYmd = parseExcelDateToYMD(found.trip_date);
+      if (savedStartYmd) {
+        setTripDate(savedStartYmd);
+        const savedEndYmd = found.end_trip_date ? parseExcelDateToYMD(found.end_trip_date) : null;
+        setEndTripDate(savedEndYmd || savedStartYmd);
+      }
+    }
     setExcelFileName(null);
     setIsRouteModifiedByDrag(false);
     setModifiedDistanceKm(null);
